@@ -1608,16 +1608,24 @@ cases, 1500 mutants) with no reports or hangs; firmware and simulator rebuild.
     .wasm files were NOT rebuilt (they load as they are). c2wasm is not
     affected.
 
+#185 FIXED -- fminf/fmaxf/fmin/fmax in tools/wasm/conez_api.h became imports
+    no host provides (found with clang 21). The header implemented them with
+    __builtin_fminf etc. and said they "compile to single instructions", but
+    clang emits calls to the C library (env.fminf / env.fmaxf / env.fmin /
+    env.fmax), so a clang-built module using one did not load. -fno-builtin
+    (#184) makes no difference to this. They are now __builtin_wasm_min_f32 /
+    max_f32 / min_f64 / max_f64: one f32.min / f32.max / f64.min / f64.max
+    instruction, which is what c2wasm has always emitted for these names, so
+    the two compilers agree. Behaviour, now documented: a NaN argument gives
+    NaN (C's fmin returns the other argument), and -0 is less than +0.
+    c2wasm and the checked-in example modules are not affected (none uses
+    them). New test tools/fwhost/test/libc.c calls every helper conez_api.h
+    compiles into a module (math, memory, string, parsing, colour/range) and
+    runs on fwhost-dram, fwhost-psram and the simulator; it fails to load
+    with the old header. Also checked: every import conez_api.h declares is
+    one the firmware links.
+
 STILL OPEN / by design:
-    - fminf/fmaxf/fmin/fmax in tools/wasm/conez_api.h become imports no host
-      provides (found 2026-12-10, clang 21): the header implements them with
-      __builtin_fminf etc. and says they "compile to single instructions",
-      but clang emits calls to env.fminf / env.fmaxf / env.fmin / env.fmax,
-      so a clang-built module that uses one does not load. -fno-builtin
-      (#184) makes no difference to this. c2wasm is not affected (it emits
-      f32.min / f32.max itself). Not fixed: the direct instruction
-      (__builtin_wasm_min_f32) treats NaN differently from C's fminf, so the
-      choice of behaviour is open.
     - sscanf of an integer too large for an int differs between the device
       and the simulator/fwhost: the host formatter hands each field to the C
       library's sscanf("%d"), which saturates at LONG_MAX -- 2147483647 on

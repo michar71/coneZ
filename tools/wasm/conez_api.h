@@ -664,16 +664,20 @@ static inline float fabsf(float x)  { return __builtin_fabsf(x); }
 static inline float floorf(float x) { return __builtin_floorf(x); }
 static inline float ceilf(float x)  { return __builtin_ceilf(x); }
 static inline float truncf(float x) { return __builtin_truncf(x); }
-static inline float fminf(float a, float b) { return __builtin_fminf(a, b); }
-static inline float fmaxf(float a, float b) { return __builtin_fmaxf(a, b); }
+/* fmin/fmax are the WASM min/max instructions. __builtin_fminf() is NOT used:
+ * clang compiles it to a call to the C library's fminf(), an import the host
+ * does not provide. One difference from C: if either argument is NaN the
+ * result is NaN (C's fmin returns the other argument). c2wasm does the same. */
+static inline float fminf(float a, float b) { return __builtin_wasm_min_f32(a, b); }
+static inline float fmaxf(float a, float b) { return __builtin_wasm_max_f32(a, b); }
 
 static inline double sqrt(double x)  { return __builtin_sqrt(x); }
 static inline double fabs(double x)  { return __builtin_fabs(x); }
 static inline double floor(double x) { return __builtin_floor(x); }
 static inline double ceil(double x)  { return __builtin_ceil(x); }
 static inline double trunc(double x) { return __builtin_trunc(x); }
-static inline double fmin(double a, double b) { return __builtin_fmin(a, b); }
-static inline double fmax(double a, double b) { return __builtin_fmax(a, b); }
+static inline double fmin(double a, double b) { return __builtin_wasm_min_f64(a, b); }
+static inline double fmax(double a, double b) { return __builtin_wasm_max_f64(a, b); }
 
 /* ---- Curve / Interpolation ---- */
 

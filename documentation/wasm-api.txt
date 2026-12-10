@@ -709,6 +709,10 @@ Math (WASM-native instructions)
   double fmin(double a, double b)  Minimum
   double fmax(double a, double b)  Maximum
 
+  fminf/fmaxf/fmin/fmax are the WASM min/max instructions, with both
+  compilers. They differ from C in one case: if either argument is NaN
+  the result is NaN (C returns the other argument). -0 is less than +0.
+
   M_PI is defined as 3.14159265358979323846.
 
 

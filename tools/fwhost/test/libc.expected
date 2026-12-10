@@ -1,0 +1,19 @@
+1.500 2.250 2.000 3.000 -2.000
+2.739 7.500 -8.000 -7.000 -7.000
+fminf 1.00 -3.00 fmaxf 2.25 2.25
+fmin -7.50 -9.00 fmax 1.00 -7.50
+nan 1 1 1 1
+zero 1 1
+abcdefghijklmnopqrst
+ababcdefghijklmnopqr
+zzzzzzzzzzijklmnopqr
+memcmp 1 0
+20 1 0 2
+123 -31 z
+2.50 -12.50
+q
+18 52 86 18 52 86
+10 -5 255 0 20
+500 20 127
+0
+done

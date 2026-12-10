@@ -75,17 +75,26 @@ with the simulator), used by `make test-sim` in tools/bas2wasm. The simulator
 compiles the string and format files above from the firmware too (they are
 not copies), so a fix to them reaches all three.
 
-The format test
----------------
-BASIC cannot call snprintf or sscanf, so the bas2wasm tests never reach them.
-
+The C module tests
+------------------
   make test
 
-builds test/format.c with clang (wasm32 target and wasm-ld needed; the test
-is skipped without clang) and runs it on fwhost-dram, fwhost-psram and, if
-it has been built, the simulator's conez-wasm-run. The output must match
-test/format.expected on all of them. After an intended change in behaviour,
-check the new output by eye and copy test/out/fwhost-dram.txt over it.
+builds each test/*.c with clang, with the flags of tools/wasm/Makefile
+(wasm32 target and wasm-ld needed; skipped without clang), and runs it on
+fwhost-dram, fwhost-psram and, if it has been built, the simulator's
+conez-wasm-run. The output must match the test's .expected file on all of
+them.
+
+  test/format.c   printf, snprintf, sprintf and sscanf. BASIC cannot call
+                  snprintf or sscanf, so the bas2wasm tests never reach them.
+  test/libc.c     every helper tools/wasm/conez_api.h compiles into a module
+                  (math, memory, string, parsing, colour/range). None of them
+                  may become an import the host does not provide; if one
+                  does, the module does not load and the test fails.
+
+After an intended change in behaviour, check the new output by eye and copy
+test/out/<test>/fwhost-dram.txt over <test>.expected. A new test is a .c
+file and its .expected file; run.sh picks it up.
 
 Keeping it working
 ------------------

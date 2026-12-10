@@ -349,6 +349,10 @@ WASM-native math (single opcode, no import):
   Float (f32):   sqrtf, fabsf, floorf, ceilf, truncf, fminf, fmaxf
   Double (f64):  sqrt, fabs, floor, ceil, trunc, fmin, fmax
 
+  fminf/fmaxf/fmin/fmax return NaN if either argument is NaN (the WASM
+  instruction's rule; C returns the other argument). conez_api.h does
+  the same for clang-built modules.
+
 Host-imported math (transcendentals via libm):
   Float (f32):   sinf, cosf, tanf, asinf, acosf, atanf, atan2f,
                  powf, expf, logf, log2f, fmodf
@@ -690,12 +694,13 @@ optimization, use clang.
 Examples
 --------
 
-All three examples in tools/wasm/examples/ compile with c2wasm:
+All four examples in tools/wasm/examples/ compile with c2wasm:
 
   cd tools/c2wasm
   ./c2wasm ../wasm/examples/rgb_cycle.c -o rgb_cycle.wasm
   ./c2wasm ../wasm/examples/hsv_rainbow.c -o hsv_rainbow.wasm
   ./c2wasm ../wasm/examples/sos_flash.c -o sos_flash.wasm
+  ./c2wasm ../wasm/examples/bench.c -o bench.wasm
 
 Output sizes (unstripped):
   rgb_cycle.wasm       341 bytes   (5 imports, 2 functions)
@@ -714,7 +719,7 @@ The test suite is in tools/c2wasm/test/. Run with:
 
 `make test` compiles each .c file to .wasm and validates with
 wasm-validate. Reject tests (reject_*.c) verify that the compiler
-correctly reports errors. The three examples in tools/wasm/examples/
+correctly reports errors. The four examples in tools/wasm/examples/
 are also compiled.
 
 `make test-runtime` is a complementary node-based harness that runs
@@ -739,7 +744,7 @@ The fold_basic/fold_nested/fold_unary/fold_compare/fold_mixed tests
 specifically pin down the constant-folding pass's behavior across
 i32/i64/f32/f64, arithmetic/bitwise/shift/comparison, mixed-type
 promotion, unary minus, and 3-slot nested-subexpression patterns.
-Currently 92 runtime tests. Most EXPECTED blocks were snapshotted from
+Currently 90 runtime tests. Most EXPECTED blocks were snapshotted from
 known-good compiler output via `node test/run_runtime.js --generate`
 (which writes a block for any clean-running test that lacks one) and
 then spot-checked against the inline `/* N */` intent comments;

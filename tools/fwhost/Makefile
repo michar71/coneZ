@@ -55,14 +55,16 @@ fwhost-dram: $(DEPS)
 fwhost-psram: $(DEPS)
 	$(call BUILD,psram,1)
 
-# The C-facing format imports (printf / snprintf / sscanf), which BASIC -- and
-# so tools/bas2wasm's `make test-host` -- cannot reach. Needs clang with the
-# wasm32 target. Also runs on the simulator's runner if it has been built.
+# C modules built with clang against tools/wasm/conez_api.h: test/format.c
+# (the printf / snprintf / sscanf imports, which BASIC -- and so tools/bas2wasm's
+# `make test-host` -- cannot reach) and test/libc.c (the helpers the header
+# compiles into a module). Needs clang with the wasm32 target. Also runs on the
+# simulator's runner if it has been built.
 SIM_RUN ?= ../../simulator/conez/build/conez-wasm-run
 test: all
 	@test/run.sh $(CURDIR)/fwhost-dram $(CURDIR)/fwhost-psram $(abspath $(SIM_RUN))
 
 clean:
-	rm -f fwhost-dram fwhost-psram obj/dram/*.o obj/psram/*.o test/out/*
+	rm -f fwhost-dram fwhost-psram obj/dram/*.o obj/psram/*.o test/out/*/*
 
 .PHONY: all test clean
