@@ -5,6 +5,12 @@
 #include <string.h>
 #include <stdio.h>
 
+// NOTE: this file is also compiled, unchanged, into the desktop simulator
+// (simulator/conez/CMakeLists.txt, fw-wasm-shared) and into tools/fwhost. Keep
+// it to wasm_internal.h, printManager.h and the C library: no ESP-IDF or
+// FreeRTOS headers, and WASM memory only through the wasm_mem_* helpers.
+// After changing it, build the simulator as well as both firmware targets.
+
 // --- Host-side printf/snprintf ---
 // Parses a format string from WASM memory, reads va_list args from WASM memory,
 // formats using the platform's snprintf.  Assumes the wasm32 clang va_list
@@ -275,8 +281,14 @@ m3ApiRawFunction(m3_host_snprintf)
                          tmp, sizeof(tmp));
     if (r < 0) m3ApiReturn(-1);
 
-    // Copy formatted output to WASM memory
-    if (buf_size > 0 && wasm_mem_check(runtime, (uint32_t)buf_ptr, (uint32_t)buf_size)) {
+    // Copy formatted output to WASM memory. sprintf() passes INT_MAX as the
+    // size ("no limit"), so a size that runs past the end of memory is cut to
+    // what is actually there, not rejected: rejecting it made sprintf() return
+    // the length and write nothing.
+    uint32_t mem_len = wasm_mem_size(runtime);
+    if (buf_size > 0 && (uint32_t)buf_ptr < mem_len) {
+        uint32_t room = mem_len - (uint32_t)buf_ptr;
+        if ((uint32_t)buf_size > room) buf_size = (int32_t)room;
         int avail = (int)sizeof(tmp) - 1;
         int copy = r < avail ? r : avail;
         if (copy > buf_size - 1) copy = buf_size - 1;

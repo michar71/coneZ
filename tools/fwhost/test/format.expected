@@ -1,0 +1,59 @@
+constant line
+
+x
+puts line
+p
+d:-42 i:77 u:3000000000 x:ff X:FF o:10 c:A s:str pct:%
+[   42] [42   ] [00042] [+42] [ 42] [0xff] [010]
+[       abc] [abc       ] [abc] [        ab]
+ll:-1234567890123 llu:18446744073709551615 llx:deadbeefcafe ld:123456
+f:3.141590 .2f:2.72 e:1.234568e+04 g:0.0001234 G:1E+20 10.3f:[     3.142] -10.1f:[2.5       ]
+mix 1 2.500000 3 4 5 six 7.250000
+star [    42] [42    ] [3.14]
+odd [%q] [%] end
+hh:300 h:70000 hhu:300
+neg0:-0.000000 inf:inf
+null:
+bad:(null)
+p-free line with trailing pct 
+abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstu
+long printf r=400
+abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstu
+long printf2 r=303
+sn basic -> r=7 [5-x-1.2]
+sn trunc8 -> r=10 [0123456]
+sn size1 -> r=3 []
+sn size0 -> r=3 [Z]
+sn big r=399 len=399
+sn bigbig r=798 len=511
+sprintf -> r=12 [00042|beef|q]
+sn wide r=101 len=101
+sn prec r=52 len=52 [0.33333333333333331482961625624739099293947219848633]
+sn wide500 r=192 len=192
+sn empty -> r=0 []
+sc1 r=3 a=42 f=3.500 w=hello
+sc2 r=4 255 26 15 99
+sc3 r=2 511 -5
+sc4 r=2 x y
+sc5 r=2 123 45 n=5
+sc6 r=1 8
+sc7 r=3 44 4464 9999999999
+sc8 r=2 2500.000 0.0100
+sc9 r=2 [abcd] [efghij]
+sc10 r=1 12 -1
+sc11 r=0 -1
+sc12 r=0 -1
+sc13 r=1 50
+sc14 r=2 1 2
+sc15 r=1 1 2
+sc16 r=2 -16 7
+sc17 r=2 3.25 [abc]
+sc18 r=1 [lead]
+sc19 r=2 4294967295 4294967295
+sc21 r=1 aea
+sc22 r=0
+sc23 r=1 len=255
+sc24 r=-1
+sc25 r=-1
+sc26 r=0
+done

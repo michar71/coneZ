@@ -5,10 +5,15 @@
  * wasm3 runtime. All functions are imported from the "env" module.
  *
  * Build C modules with:
- *   clang --target=wasm32 -O2 -nostdlib \
+ *   clang --target=wasm32 -mbulk-memory -O2 -fno-builtin -nostdlib \
  *     -Wl,--no-entry -Wl,--export=setup -Wl,--export=loop \
  *     -Wl,--allow-undefined \
  *     -o module.wasm module.c
+ *
+ * -mbulk-memory: memcpy/memset/memmove below compile to memory.copy/fill.
+ * -fno-builtin:  required. Without it clang rewrites printf("text\n") as
+ *                puts() and printf("\n") as putchar(), as imports the host
+ *                does not provide, and the module will not load.
  *
  * Entry points (export one or both):
  *   void setup()  — called once at load

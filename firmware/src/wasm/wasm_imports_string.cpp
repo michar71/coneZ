@@ -6,6 +6,12 @@
 #include <stdio.h>
 #include <ctype.h>
 
+// NOTE: this file is also compiled, unchanged, into the desktop simulator
+// (simulator/conez/CMakeLists.txt, fw-wasm-shared) and into tools/fwhost. Keep
+// it to wasm_internal.h, printManager.h and the C library: no ESP-IDF or
+// FreeRTOS headers, and WASM memory only through the wasm_mem_* helpers.
+// After changing it, build the simulator as well as both firmware targets.
+
 // ---- String Pool ----
 // Host-managed free-list allocator operating on WASM linear memory.
 // Pool region: 0x8000 .. 0xF000 (28KB)

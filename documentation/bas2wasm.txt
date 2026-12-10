@@ -1171,8 +1171,11 @@ through the PSRAM calls, the ConeZ board). Only the hardware is stubbed --
 see tools/fwhost/README.txt. A bug in the firmware's imports fails here; it
 cannot fail test-runtime. `make test-sim` does the same with the simulator's
 host code, through its headless runner conez-wasm-run (built with the
-simulator). Run all three after changing the compiler, the harness or
-either host's imports.
+simulator). The simulator's string and FORMAT imports are the firmware's own
+source files, compiled in (see simulator.txt); its other imports and its run
+sequence are its own code. Run all three after changing the compiler, the
+harness or either host's imports -- and rebuild the simulator first if the
+change was to the firmware's string or format file.
 
   make test-runtime     Node harness             107 tests
   make test-host        firmware code, 2 builds  108 tests each

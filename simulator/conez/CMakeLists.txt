@@ -49,6 +49,30 @@ target_include_directories(c2wasm-embed PRIVATE
 target_compile_definitions(c2wasm-embed PRIVATE BUILD_NUMBER=${BUILD_NUMBER})
 target_compile_options(c2wasm-embed PRIVATE -w)
 
+# ---- firmware WASM imports compiled unchanged ----
+# The string imports (BASIC strings, the string pool and low heap) and the
+# FORMAT / printf / snprintf / sscanf imports are the FIRMWARE's own source
+# files, not a simulator copy: the simulator used to keep hand-mirrored copies
+# and they drifted (documentation/known-bugs.txt #180). They reach WASM memory
+# only through the wasm_mem_* helpers in wasm_psram_glue.cpp, which use plain
+# memory here (d_m3UsePsramMemory is not defined), and print through
+# printfnl(), which src/wasm/sim_fw_shim.cpp supplies.
+#
+# A separate library so that the firmware's include directory and the
+# printManager.h stand-in are visible to these files only.
+set(FW_WASM_DIR ${CMAKE_SOURCE_DIR}/../../firmware/src/wasm)
+add_library(fw-wasm-shared STATIC
+    ${FW_WASM_DIR}/wasm_imports_string.cpp
+    ${FW_WASM_DIR}/wasm_format.cpp
+    ${FW_WASM_DIR}/wasm_psram_glue.cpp
+)
+target_include_directories(fw-wasm-shared PRIVATE
+    ${FW_WASM_DIR}
+    src/wasm/fwshim
+)
+target_compile_definitions(fw-wasm-shared PRIVATE INCLUDE_WASM)
+target_link_libraries(fw-wasm-shared PUBLIC m3)
+
 # ---- simulator executable ----
 set(SIM_SOURCES
     src/main.cpp
@@ -71,8 +95,7 @@ set(SIM_SOURCES
     src/wasm/sim_wasm_imports_io.cpp
     src/wasm/sim_wasm_imports_file.cpp
     src/wasm/sim_wasm_imports_math.cpp
-    src/wasm/sim_wasm_imports_string.cpp
-    src/wasm/sim_wasm_imports_format.cpp
+    src/wasm/sim_fw_shim.cpp
     src/wasm/sim_wasm_imports_gpio.cpp
     src/wasm/sim_wasm_imports_compression.cpp
     src/wasm/sim_wasm_imports_deflate.cpp
@@ -99,7 +122,7 @@ target_compile_definitions(conez-simulator PRIVATE
     BUILD_NUMBER=${BUILD_NUMBER}
 )
 
-target_link_libraries(conez-simulator PRIVATE Qt6::Widgets Qt6::Network m3 bas2wasm-embed c2wasm-embed ZLIB::ZLIB m)
+target_link_libraries(conez-simulator PRIVATE Qt6::Widgets Qt6::Network fw-wasm-shared m3 bas2wasm-embed c2wasm-embed ZLIB::ZLIB m)
 
 # ---- headless runner: the same WASM runtime and host imports, no GUI ----
 # Used by the compilers' runtime tests (tools/bas2wasm: make test-sim).
@@ -117,8 +140,7 @@ add_executable(conez-wasm-run
     src/wasm/sim_wasm_imports_io.cpp
     src/wasm/sim_wasm_imports_file.cpp
     src/wasm/sim_wasm_imports_math.cpp
-    src/wasm/sim_wasm_imports_string.cpp
-    src/wasm/sim_wasm_imports_format.cpp
+    src/wasm/sim_fw_shim.cpp
     src/wasm/sim_wasm_imports_gpio.cpp
     src/wasm/sim_wasm_imports_compression.cpp
     src/wasm/sim_wasm_imports_deflate.cpp
@@ -128,7 +150,7 @@ add_executable(conez-wasm-run
 target_include_directories(conez-wasm-run PRIVATE
     src src/state src/wasm thirdparty/wasm3/source
 )
-target_link_libraries(conez-wasm-run PRIVATE Qt6::Core m3 ZLIB::ZLIB m)
+target_link_libraries(conez-wasm-run PRIVATE Qt6::Core fw-wasm-shared m3 ZLIB::ZLIB m)
 
 # Increment build number after successful build
 add_custom_command(TARGET conez-simulator POST_BUILD

@@ -1547,7 +1547,86 @@ cases, 1500 mutants) with no reports or hangs; firmware and simulator rebuild.
     native WasmTask stack (10 KB) holds at the deepest wasm3 recursion cannot
     be checked off the device.
 
+#182 CHANGED -- The simulator compiles the firmware's string and format
+    imports instead of keeping copies (2026-12-10). sim_wasm_imports_string.cpp
+    and sim_wasm_imports_format.cpp are gone; the simulator builds
+    firmware/src/wasm/wasm_imports_string.cpp, wasm_format.cpp and
+    wasm_psram_glue.cpp unchanged (fw-wasm-shared in its CMakeLists.txt,
+    stock wasm3, plain memory) with a printfnl() stand-in
+    (src/wasm/sim_fw_shim.cpp, src/wasm/fwshim/printManager.h). All five #180
+    bugs were in the two removed files; that class of drift cannot recur for
+    strings and formatting, and a fix there is made once. Cost: those three
+    firmware files must stay free of ESP-IDF/FreeRTOS headers (noted at the
+    top of each), and the simulator must be rebuilt after changing them.
+    Checked by running every C and BASIC test program (228) on the old and
+    the new build: output identical apart from clock and random values.
+    A C module exercising printf/snprintf/sscanf directly (now
+    tools/fwhost/test/format.c) showed where the removed copy had differed
+    from the device; all of these now behave as on the device:
+    - sscanf: %o was not supported; a field width on a number (%3d%2d) was
+      ignored; %lld and %lf stored only 4 of the 8 bytes; %n was skipped at
+      the end of the input; %s was not limited to 255 characters; a string or
+      format pointer outside memory returned 0 where the device returns -1;
+      an output pointer outside memory was counted as a conversion.
+    - printf: a format ending in a lone '%' printed a NUL byte; field widths
+      were cut at 128 where the device allows 192.
+
+#183 FIXED -- sprintf() wrote nothing (wasm_format.cpp, host_snprintf; device
+    and simulator). conez_api.h implements sprintf() as host_snprintf() with
+    size INT_MAX; the host rejected any size reaching past the end of WASM
+    memory, skipped the copy and still returned the length, so the buffer
+    kept its old contents. A size past the end of memory is now cut to the
+    memory that is there. snprintf() with a real size was not affected.
+    Affects C modules built with clang against conez_api.h (c2wasm has no
+    sprintf). Found by tools/fwhost/test/format.c (`make test` in
+    tools/fwhost), which now covers printf, snprintf, sprintf and sscanf on
+    both firmware memory configurations and the simulator. With the sources
+    shared (#182) the one fix covers the simulator too.
+
+#184 FIXED -- C modules built with a current clang could fail to load
+    (tools/wasm/Makefile and the documented compile command; found with clang
+    21). clang treats printf/puts/putchar as the C library's and rewrites
+    printf("text\n") as puts("text") and printf("\n") as putchar('\n'),
+    emitting them as IMPORTS (env.puts, env.putchar) rather than using the
+    static inline versions in conez_api.h. No host provides those imports, so
+    the module does not load ("no entry point" in the simulator). Worse, in a
+    file that also calls puts() itself the rewritten call binds to the inline
+    puts() after the optimizer has specialised it for its one visible
+    argument: tools/fwhost/test/format.c built without the flag prints
+    "puts line" where printf("constant line\n") should print. Whether a
+    call is rewritten depends on the clang version and the rest of the file:
+    examples/bench.c rebuilt today imported env.puts, the checked-in
+    bench.wasm (older clang) does not. Fix: -fno-builtin in the Makefile's
+    CFLAGS and in every documented command (wasm-api.txt, AGENTS.md,
+    conez_api.h, the example sources). Checked: the four examples build to
+    the same imports as before (bench without env.puts); memcpy/memset/
+    memmove still compile to memory.copy/fill; a module using the header's
+    string, memory, parsing and math helpers gives identical output with and
+    without the flag on fwhost-dram, fwhost-psram and the simulator. The
+    format test (tools/fwhost, `make test`) is built with these flags and
+    starts with the calls that used to be rewritten. The checked-in example
+    .wasm files were NOT rebuilt (they load as they are). c2wasm is not
+    affected.
+
 STILL OPEN / by design:
+    - fminf/fmaxf/fmin/fmax in tools/wasm/conez_api.h become imports no host
+      provides (found 2026-12-10, clang 21): the header implements them with
+      __builtin_fminf etc. and says they "compile to single instructions",
+      but clang emits calls to env.fminf / env.fmaxf / env.fmin / env.fmax,
+      so a clang-built module that uses one does not load. -fno-builtin
+      (#184) makes no difference to this. c2wasm is not affected (it emits
+      f32.min / f32.max itself). Not fixed: the direct instruction
+      (__builtin_wasm_min_f32) treats NaN differently from C's fminf, so the
+      choice of behaviour is open.
+    - sscanf of an integer too large for an int differs between the device
+      and the simulator/fwhost: the host formatter hands each field to the C
+      library's sscanf("%d"), which saturates at LONG_MAX -- 2147483647 on
+      the device (32-bit long), but a 64-bit value on the desktop that then
+      wraps to -1 when stored. Overflowing input only; left out of
+      tools/fwhost/test/format.c for that reason.
+    - printf %hhd / %hd do not narrow the value (300 prints as 300, not 44),
+      and sscanf %5c stores one character. Small departures from C in the
+      host formatter, same on device and simulator.
     - READ into a variable with no type suffix makes it an integer (the docs
       example now uses F#). Consistent with the typing rule, not changed.
     - NOT on a variable holding a PIN_READ() level is bitwise (#177 catches
@@ -1556,5 +1635,7 @@ STILL OPEN / by design:
     - A `>` or FORMAT line is cut at 255 characters and loses its newline;
       INSTR searches only the first 255 characters (#179). Documented limits
       of the host imports, not changed.
-    - The simulator's host imports remain a hand-kept copy of the firmware's
-      (#180 shows the cost); test-sim now catches drift in tested behaviour.
+    - The simulator's other host imports (LED, sensor, time, GPIO, system,
+      print, file, math, compression) remain hand-kept copies of the
+      firmware's; strings and formatting are shared source since #182. Math
+      and file could be shared the same way; not done.

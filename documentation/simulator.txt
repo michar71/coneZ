@@ -416,7 +416,9 @@ Source Layout
       ├── wasm/
       │   ├── sim_wasm_runtime     wasm3 lifecycle, m3_Yield
       │   ├── sim_wasm_imports.h   link function declarations
-      │   └── sim_wasm_imports_*   11 import category files
+      │   ├── sim_wasm_imports_*   10 import category files
+      │   ├── sim_fw_shim.cpp      printfnl() for the shared firmware files
+      │   └── fwshim/              header stand-ins for those files
       ├── compiler/
       │   ├── bas2wasm_embed.c     single-TU embedded bas2wasm
       │   └── c2wasm_embed.c       single-TU embedded c2wasm
@@ -431,6 +433,25 @@ Keeping Firmware and Simulator in Sync
 The simulator mirrors the firmware's WASM host imports. When the firmware
 API changes, the simulator must be updated to match so that programs behave
 identically in both environments.
+
+  Shared, not mirrored:
+    The string imports and the FORMAT / printf / snprintf / sscanf imports
+    are not simulator code. The simulator compiles the firmware's own files
+
+      firmware/src/wasm/wasm_imports_string.cpp
+      firmware/src/wasm/wasm_format.cpp
+      firmware/src/wasm/wasm_psram_glue.cpp    (the wasm_mem_* helpers)
+
+    unchanged, as the fw-wasm-shared library in CMakeLists.txt. They reach
+    WASM memory only through the wasm_mem_* helpers (plain memory here) and
+    print through printfnl(), which src/wasm/sim_fw_shim.cpp routes to the
+    console. A change to one of those files needs no simulator edit, only a
+    simulator rebuild; in return they must not include ESP-IDF or FreeRTOS
+    headers. A header they start to include needs a stand-in in
+    src/wasm/fwshim/ (printManager.h is the only one today).
+
+    Everything below is about the other import files, which are still
+    hand-kept copies.
 
   Adding a new host import:
     1. Add the m3ApiRawFunction wrapper and m3_LinkRawFunction call to the

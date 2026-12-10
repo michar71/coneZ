@@ -71,7 +71,21 @@ anything that depends on the ESP32 itself (stack sizes of FreeRTOS tasks,
 32-bit pointers, the real PSRAM driver and its cache). It is a 64-bit build.
 
 The simulator has the equivalent for ITS host code: conez-wasm-run (built
-with the simulator), used by `make test-sim` in tools/bas2wasm.
+with the simulator), used by `make test-sim` in tools/bas2wasm. The simulator
+compiles the string and format files above from the firmware too (they are
+not copies), so a fix to them reaches all three.
+
+The format test
+---------------
+BASIC cannot call snprintf or sscanf, so the bas2wasm tests never reach them.
+
+  make test
+
+builds test/format.c with clang (wasm32 target and wasm-ld needed; the test
+is skipped without clang) and runs it on fwhost-dram, fwhost-psram and, if
+it has been built, the simulator's conez-wasm-run. The output must match
+test/format.expected on all of them. After an intended change in behaviour,
+check the new output by eye and copy test/out/fwhost-dram.txt over it.
 
 Keeping it working
 ------------------

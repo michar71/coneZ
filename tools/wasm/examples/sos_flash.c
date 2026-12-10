@@ -9,7 +9,7 @@
  *
  * Build:
  *   cd tools/wasm
- *   clang --target=wasm32 -O2 -nostdlib \
+ *   clang --target=wasm32 -mbulk-memory -O2 -fno-builtin -nostdlib \
  *     -Wl,--no-entry -Wl,--export=setup -Wl,--export=loop \
  *     -Wl,--allow-undefined \
  *     -I . -o examples/sos_flash.wasm examples/sos_flash.c

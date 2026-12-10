@@ -42,16 +42,32 @@ C modules (Option 1 — c2wasm, no external dependencies):
 C modules (Option 2 — clang, full C with optimization):
 
   cd tools/wasm
-  clang --target=wasm32 -mbulk-memory -O2 -nostdlib \
+  clang --target=wasm32 -mbulk-memory -O2 -fno-builtin -nostdlib \
     -Wl,--no-entry -Wl,--export=setup -Wl,--export=loop \
     -Wl,--allow-undefined \
     -I . -o module.wasm module.c
 
   Include conez_api.h to get all imports, libc-equivalent functions,
   and helper utilities. The -mbulk-memory flag enables WASM memory.copy
-  and memory.fill instructions for memcpy/memset/memmove. Strip debug
-  sections with llvm-strip (or wasm-strip) to minimize binary size —
-  the Makefile does this automatically.
+  and memory.fill instructions for memcpy/memset/memmove.
+
+  -fno-builtin is required. Without it clang assumes printf, puts and
+  putchar are the C library's and rewrites printf("text\n") as
+  puts("text") and printf("\n") as putchar('\n'), emitting them as
+  imports (env.puts, env.putchar). The hosts provide no such imports
+  -- conez_api.h supplies puts and putchar as inline code -- so the
+  module fails to load, typically reported as "no entry point". If the
+  file also calls puts() itself, the rewritten call lands on the inline
+  puts() after the optimizer has specialised it, and can print the
+  wrong text instead. Which calls get rewritten depends on the clang
+  version and on the rest of the file, so a module can work one day and
+  not the next. To check a module, list its imports: every one must be
+  a ConeZ host function.
+
+    wasm-objdump -x module.wasm | grep 'env\.'
+
+  Strip debug sections with llvm-strip (or wasm-strip) to minimize
+  binary size — the Makefile does this automatically.
 
 Use `make -C tools/wasm` to build all examples.
 Use `make -C tools/wasm install` to copy .wasm files to firmware/data/.
@@ -470,7 +486,9 @@ Printf (host-imported formatting)
 
   int host_snprintf(char *buf, int size, char *fmt, void *args)
       Format a string into a WASM memory buffer. Used internally
-      by the snprintf()/sprintf() wrappers.
+      by the snprintf()/sprintf() wrappers. A size that reaches past
+      the end of WASM memory is cut to the memory available (sprintf()
+      passes INT_MAX). Returns the full formatted length, like C.
 
   Module authors call the standard C functions printf(), snprintf(),
   sprintf(), puts(), putchar() — the header routes them through these

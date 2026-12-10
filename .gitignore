@@ -46,3 +46,4 @@ simulator/conez/build/
 
 # Claude Code local session/agent files
 .claude/
+tools/fwhost/test/out/

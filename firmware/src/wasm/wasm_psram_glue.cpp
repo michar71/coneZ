@@ -4,6 +4,11 @@
 #include "m3_env.h"
 #include "m3_config.h"
 
+// NOTE: this file is also compiled, unchanged, into the desktop simulator
+// (simulator/conez/CMakeLists.txt, fw-wasm-shared) and into tools/fwhost. The
+// simulator builds it with d_m3UsePsramMemory undefined, against stock wasm3:
+// keep everything PSRAM- or fork-specific inside #if d_m3UsePsramMemory.
+
 #if d_m3UsePsramMemory
 #include "psram.h"
 
