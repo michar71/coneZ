@@ -11,7 +11,7 @@ CtrlEntry *ctrl_stk;
 char *data_buf;
 #else
 Symbol syms[MAX_SYMS];
-FuncCtx func_bufs[MAX_FUNCS];
+FuncCtx func_bufs[MAX_FUNCS + 1];
 CtrlEntry ctrl_stk[MAX_CTRL];
 char data_buf[MAX_STRINGS];
 #endif
@@ -29,6 +29,10 @@ int src_pos;
 int line_num;
 char *src_file;
 
+/* The whole source file: `source` moves between it, included files and
+ * macro bodies while lexing, this is what gets freed. */
+static char *main_source;
+
 int tok;
 int tok_ival;
 int64_t tok_i64;
@@ -36,27 +40,318 @@ int tok_int_is_64;
 int tok_int_unsigned;
 float tok_fval;
 double tok_dval;
-char tok_sval[1024];
 int tok_slen;
 
 int had_error;
-int nglobals;
 
 int has_setup;
 int has_loop;
-int type_had_pointer;
 int type_had_const;
 int type_had_unsigned;
 int type_last_struct_id;
+int cw_type_static;
+int cw_no_side_effects;
+
+int cw_nuser_globals;
+uint8_t cw_callgraph[MAX_FUNCS][(MAX_FUNCS + 7) / 8];
 
 FoldSlot fold_p, fold_a, fold_b;
+
+/* ================================================================
+ *  Diagnostics
+ * ================================================================ */
+
+void error_fmt(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    cw_vreport(1, src_file ? src_file : "<input>", line_num, fmt, ap);
+    va_end(ap);
+    had_error = 1;
+}
+
+void error_at(const char *msg) {
+    error_fmt("%s", msg);
+}
+
+/* The host's stack is nearly used up (cw_stack_tight). */
+CW_NOINLINE void cw_stack_fatal(void) {
+    cw_fatal("%s:%d: error: code nested too deeply for the compiler's stack here "
+             "(split the expression, or move nested code into a function)\n",
+             src_file ? src_file : "<input>", line_num);
+}
+
+void warn_fmt(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    cw_vreport(0, src_file ? src_file : "<input>", line_num, fmt, ap);
+    va_end(ap);
+}
+
+/* ================================================================
+ *  Symbol table
+ * ================================================================ */
+
+/* Look a name up as a variable, function or import: innermost scope first.
+ * Macros are not found here -- the lexer expands them, and a name that
+ * reaches the parser is never a macro reference. */
+Symbol *find_sym(const char *name) {
+    for (int i = nsym - 1; i >= 0; i--) {
+        Symbol *s = &syms[i];
+        if (s->kind == SYM_DEFINE || s->kind == SYM_DEAD) continue;
+        if (s->scope <= cur_scope && strcmp(s->name, name) == 0) return s;
+    }
+    return NULL;
+}
+
+Symbol *find_sym_kind(const char *name, SymKind kind) {
+    for (int i = nsym - 1; i >= 0; i--)
+        if (syms[i].kind == kind && strcmp(syms[i].name, name) == 0)
+            return &syms[i];
+    return NULL;
+}
+
+/* Heap blocks owned by a local variable while code that can end the compile
+ * runs. In the embedded build cw_fatal() is a longjmp out of the compiler,
+ * so nobody would free them: c2wasm_reset() frees whatever is still held. */
+#define CW_MAX_HELD 48     /* nested for-loops and nested scratch compiles hold one each */
+static void *held[CW_MAX_HELD];
+
+void *cw_hold(void *p) {
+    for (int i = 0; i < CW_MAX_HELD; i++)
+        if (!held[i]) { held[i] = p; break; }
+    return p;
+}
+
+void cw_unhold(void *p) {
+    for (int i = 0; i < CW_MAX_HELD; i++)
+        if (held[i] == p) { held[i] = NULL; break; }
+}
+
+static void sym_room(void) {
+    if (nsym >= MAX_SYMS)
+        cw_fatal("%s:%d: error: too many symbols (limit %d)\n",
+                 src_file ? src_file : "<input>", line_num, MAX_SYMS);
+}
+
+static Symbol *new_sym(SymKind kind, CType ct) {
+    sym_room();
+    Symbol *s = &syms[nsym++];
+    memset(s, 0, sizeof(*s));
+    s->kind = kind;
+    s->ctype = ct;
+    s->type_info = type_base(ct);
+    s->imp_id = -1;
+    s->scope = cur_scope;
+    return s;
+}
+
+Symbol *add_sym(const char *name, SymKind kind, CType ct) {
+    size_t n = strlen(name);
+    sym_room();                              /* may end the compile: before anything is allocated */
+    char *copy = (char *)cw_malloc(n + 1);   /* before the slot is taken */
+    memcpy(copy, name, n + 1);
+    Symbol *s = new_sym(kind, ct);
+    s->name = copy;
+    s->name_owned = 1;
+    return s;
+}
+
+/* For names that are string constants (the API import table). */
+Symbol *add_sym_static(const char *name, SymKind kind, CType ct) {
+    Symbol *s = new_sym(kind, ct);
+    s->name = (char *)name;
+    s->name_owned = 0;
+    return s;
+}
+
+void cw_sym_release(Symbol *s) {
+    if (s->name_owned) cw_free(s->name);
+    cw_free(s->macro_val);
+    s->name = (char *)"";
+    s->name_owned = 0;
+    s->macro_val = NULL;
+}
+
+/* Leave a scope: forget every symbol declared deeper than target_scope.
+ * The table is compacted rather than cut at the first survivor, because
+ * symbols of scope 0 can be added while a function is being compiled (a
+ * #define in a function body, the function's own symbol after its
+ * parameters) and must not shield the locals in front of them. */
+void cw_pop_scope(int target_scope) {
+    int w = 0;
+    for (int r = 0; r < nsym; r++) {
+        if (syms[r].scope > target_scope) {
+            cw_sym_release(&syms[r]);
+            continue;
+        }
+        if (w != r) syms[w] = syms[r];
+        w++;
+    }
+    nsym = w;
+}
+
+/* ================================================================
+ *  Data section, locals, frames
+ * ================================================================ */
+
+/* Globals, static locals and string literals share one buffer. */
+static void data_full(int need) {
+    error_fmt("global data is full: %d bytes are in use and this needs %d more (the limit is %d)",
+              data_len - CW_DATA_BASE, need, MAX_STRINGS - CW_DATA_BASE);
+}
+
+int add_string(const char *s, int len) {
+    if (len < 0 || data_len + len + 1 > MAX_STRINGS) { data_full(len + 1); return CW_DATA_BASE; }
+    int off = data_len;
+    memcpy(data_buf + data_len, s, len);
+    data_buf[data_len + len] = 0;
+    data_len += len + 1;
+    return off;
+}
+
+/* Reserve zeroed bytes in the data section; returns their address. */
+int add_data_zeros(int size, int align) {
+    if (align < 1) align = 1;
+    int off = (data_len + (align - 1)) & ~(align - 1);
+    if (size < 0 || size > MAX_STRINGS || off > MAX_STRINGS - size) {
+        data_full(size);
+        return CW_DATA_BASE;
+    }
+    if (off > data_len) memset(data_buf + data_len, 0, off - data_len);
+    memset(data_buf + off, 0, size);
+    data_len = off + size;
+    return off;
+}
+
+int alloc_local(uint8_t wtype) {
+    FuncCtx *f = &func_bufs[cur_func];
+    if (f->nlocals >= CW_MAX_LOCALS)
+        cw_fatal("%s:%d: error: too many local variables in one function (limit %d)\n",
+                 src_file ? src_file : "<input>", line_num, CW_MAX_LOCALS);
+    int idx = f->nparams + f->nlocals;
+    f->tmp_state[f->nlocals] = 0;
+    f->local_types[f->nlocals++] = wtype;
+    return idx;
+}
+
+int cw_tmp_get(uint8_t wtype) {
+    FuncCtx *f = &func_bufs[cur_func];
+    for (int i = 0; i < f->nlocals; i++) {
+        if (f->tmp_state[i] == 1 && f->local_types[i] == wtype) {
+            f->tmp_state[i] = 2;
+            return f->nparams + i;
+        }
+    }
+    int idx = alloc_local(wtype);
+    f->tmp_state[idx - f->nparams] = 2;
+    return idx;
+}
+
+void cw_tmp_put(int idx) {
+    FuncCtx *f = &func_bufs[cur_func];
+    int i = idx - f->nparams;
+    if (i >= 0 && i < f->nlocals && f->tmp_state[i] == 2) f->tmp_state[i] = 1;
+}
+
+/* The local that holds the base of the current function's frame. */
+int cw_fp_local(void) {
+    FuncCtx *f = &func_bufs[cur_func];
+    if (f->fp_local < 0) f->fp_local = alloc_local(WASM_I32);
+    return f->fp_local;
+}
+
+/* Reserve bytes in the current function's frame; returns the offset. */
+int cw_frame_alloc(int size, int align) {
+    FuncCtx *f = &func_bufs[cur_func];
+    if (align < 1) align = 1;
+    if (align > 8) align = 8;
+    int off = (f->frame_size + (align - 1)) & ~(align - 1);
+    if (size < 0 || size > CW_MAX_OBJECT || off > CW_MAX_OBJECT - size) {
+        error_fmt("local variables of '%s' are too large (the limit is %d bytes)",
+                  f->name ? f->name : "?", CW_MAX_OBJECT);
+        return 0;
+    }
+    f->frame_size = off + size;
+    (void)cw_fp_local();
+    return off;
+}
+
+void cw_add_ret_site(void) {
+    FuncCtx *f = &func_bufs[cur_func];
+    if (f->nret_sites >= f->ret_cap) {
+        int ncap = f->ret_cap ? f->ret_cap * 2 : 8;
+        f->ret_sites = (int *)cw_realloc(f->ret_sites, (size_t)ncap * sizeof(int));
+        f->ret_cap = ncap;
+    }
+    f->ret_sites[f->nret_sites++] = f->code.len;
+}
+
+/* ================================================================
+ *  Compile
+ * ================================================================ */
+
+static void func_ctx_init(FuncCtx *f) {
+    buf_init(&f->code);
+    f->name = NULL;
+    f->nparams = 0;
+    f->nlocals = 0;
+    f->ncall_fixups = 0;
+    f->return_type = CT_VOID;
+    f->frame_size = 0;
+    f->fp_local = -1;
+    f->ret_sites = NULL;
+    f->nret_sites = 0;
+    f->ret_cap = 0;
+    f->sw_pass_local = -1;
+}
+
+static void compiler_state_init(void) {
+    nsym = 0;
+    cur_scope = 0;
+    nfuncs = 0;
+    cur_func = CW_SCRATCH_FUNC;   /* no function yet: stray code goes nowhere */
+    ctrl_sp = 0;
+    block_depth = 0;
+    /* addresses below CW_DATA_BASE are never handed out: no object is at NULL */
+    memset(data_buf, 0, CW_DATA_BASE);
+    data_len = CW_DATA_BASE;
+    had_error = 0;
+    has_setup = 0;
+    has_loop = 0;
+    type_had_const = 0;
+    type_had_unsigned = 0;
+    type_last_struct_id = -1;
+    cw_type_static = 0;
+    cw_no_side_effects = 0;
+    n_struct_types = 0;
+    fold_reset();
+    memset(imp_used, 0, sizeof(imp_used));
+    memset(cw_callgraph, 0, sizeof(cw_callgraph));
+    cw_nuser_globals = 0;
+    for (int i = 0; i <= MAX_FUNCS; i++)
+        func_ctx_init(&func_bufs[i]);
+}
 
 void cw_compile(void) {
     lex_init();
     preproc_init();
+    type_init();
+    expr_init();
+    stmt_init();
     next_token();
     while (tok != TOK_EOF && !had_error) {
         parse_top_level();
+        cw_diag_flush();    /* report what was found, now that the stack is shallow */
+    }
+    lex_reset();   /* back to the main source: an error may have left us inside an include */
+
+    /* Check for forward-declared but undefined functions */
+    for (int i = 0; i < nsym; i++) {
+        if (syms[i].kind == SYM_FUNC && !syms[i].is_defined) {
+            cw_error("%s: error: function '%s' declared but not defined\n",
+                     src_file ? src_file : "<input>", syms[i].name);
+            had_error = 1;
+        }
     }
 }
 
@@ -64,79 +359,29 @@ void cw_compile(void) {
  *  Library API
  * ================================================================ */
 
-Buf c2wasm_compile_buffer(const char *src, int len, const char *filename) {
+static CW_NOINLINE Buf compile_buffer(const char *src, int len, const char *filename) {
     Buf result;
     buf_init(&result);
 
 #ifdef C2WASM_EMBEDDED
     syms = (Symbol *)cw_calloc(MAX_SYMS, sizeof(Symbol));
-    func_bufs = (FuncCtx *)cw_calloc(MAX_FUNCS, sizeof(FuncCtx));
+    func_bufs = (FuncCtx *)cw_calloc(MAX_FUNCS + 1, sizeof(FuncCtx));
     ctrl_stk = (CtrlEntry *)cw_calloc(MAX_CTRL, sizeof(CtrlEntry));
     data_buf = (char *)cw_calloc(MAX_STRINGS, 1);
     struct_types = (StructType *)cw_calloc(MAX_STRUCT_TYPES, sizeof(StructType));
-    if (!syms || !func_bufs || !ctrl_stk || !data_buf || !struct_types) {
-        cw_error("c2wasm: out of memory\n");
-        c2wasm_reset();
-        return result;
-    }
 #endif
 
-    /* Copy source so #include can cw_free(source) safely during splicing */
-    source = (char *)cw_malloc(len + 1);
-    if (!source) {
-        cw_error("c2wasm: out of memory\n");
-#ifdef C2WASM_EMBEDDED
-        c2wasm_reset();
-#endif
-        return result;
-    }
-    memcpy(source, src, len);
-    source[len] = 0;
+    main_source = (char *)cw_malloc((size_t)len + 1);
+    memcpy(main_source, src, (size_t)len);
+    main_source[len] = 0;
+    source = main_source;
     src_len = len;
     src_pos = 0;
     line_num = 1;
     src_file = filename ? (char *)filename : NULL;
 
-    /* Globals: 0 = _heap_ptr, 1 = __line */
-    nglobals = 2;
-    nsym = 0;
-    cur_scope = 0;
-    nfuncs = 0;
-    cur_func = 0;
-    ctrl_sp = 0;
-    block_depth = 0;
-    data_len = 0;
-    had_error = 0;
-    has_setup = 0;
-    has_loop = 0;
-    type_had_pointer = 0;
-    type_had_const = 0;
-    type_had_unsigned = 0;
-    type_last_struct_id = -1;
-    n_struct_types = 0;
-    fold_p.valid = fold_a.valid = fold_b.valid = 0;
-    memset(imp_used, 0, sizeof(imp_used));
-
-    /* Initialize function buffers */
-    for (int i = 0; i < MAX_FUNCS; i++) {
-        buf_init(&func_bufs[i].code);
-        func_bufs[i].name = NULL;
-        func_bufs[i].nparams = 0;
-        func_bufs[i].nlocals = 0;
-        func_bufs[i].ncall_fixups = 0;
-        func_bufs[i].return_type = CT_VOID;
-    }
-
+    compiler_state_init();
     cw_compile();
-
-    /* Check for forward-declared but undefined functions */
-    for (int i = 0; i < nsym; i++) {
-        if (syms[i].kind == SYM_FUNC && !syms[i].is_defined) {
-            cw_error("%s: error: function '%s' declared but not defined\n",
-                    src_file ? src_file : "<input>", syms[i].name);
-            had_error = 1;
-        }
-    }
 
     if (had_error) {
         return result;  /* len == 0 signals error */
@@ -149,27 +394,60 @@ Buf c2wasm_compile_buffer(const char *src, int len, const char *filename) {
     }
 
     result = assemble_to_buf();
+    if (had_error) {
+        buf_free(&result);
+        buf_init(&result);
+    }
+    return result;
+}
+
+Buf c2wasm_compile_buffer(const char *src, int len, const char *filename) {
+#ifdef C2WASM_EMBEDDED
+    cw_diag_begin();
+    if (setjmp(cw_inner_bail) != 0) {
+        /* cw_fatal() somewhere below. Its message is in the queue: report
+         * it from here, where the stack is shallow again, then leave the
+         * way the host expects a fatal error to. */
+        cw_diag_end();
+        longjmp(cw_bail, 1);
+    }
+    cw_inner_armed = 1;
+#endif
+    Buf result = compile_buffer(src, len, filename);
+#ifdef C2WASM_EMBEDDED
+    cw_diag_end();
+#endif
     return result;
 }
 
 void c2wasm_reset(void) {
+    lex_reset();
+    for (int i = 0; i < CW_MAX_HELD; i++) {
+        cw_free(held[i]);
+        held[i] = NULL;
+    }
     /* Free any allocated code buffers and names */
 #ifdef C2WASM_EMBEDDED
     if (func_bufs)
 #endif
     {
-        for (int i = 0; i < MAX_FUNCS; i++) {
+        for (int i = 0; i <= MAX_FUNCS; i++) {
             buf_free(&func_bufs[i].code);
             cw_free(func_bufs[i].name);
             func_bufs[i].name = NULL;
+            cw_free(func_bufs[i].ret_sites);
+            func_bufs[i].ret_sites = NULL;
+            func_bufs[i].nret_sites = func_bufs[i].ret_cap = 0;
         }
     }
 #ifdef C2WASM_EMBEDDED
-    /* Free heap-allocated macro_val strings */
-    if (syms) {
+    if (syms)
+#endif
+    {
         for (int i = 0; i < nsym; i++)
-            cw_free(syms[i].macro_val);
+            cw_sym_release(&syms[i]);
     }
+#ifdef C2WASM_EMBEDDED
     cw_free(syms); syms = NULL;
     cw_free(func_bufs); func_bufs = NULL;
     cw_free(ctrl_stk); ctrl_stk = NULL;
@@ -183,17 +461,18 @@ void c2wasm_reset(void) {
     ctrl_sp = 0;
     block_depth = 0;
     data_len = 0;
-    nglobals = 0;
     had_error = 0;
     has_setup = 0;
     has_loop = 0;
-    type_had_pointer = 0;
     type_had_const = 0;
     type_had_unsigned = 0;
     type_last_struct_id = -1;
+    cw_type_static = 0;
+    cw_no_side_effects = 0;
     n_struct_types = 0;
     memset(imp_used, 0, sizeof(imp_used));
-    cw_free(source);
+    cw_free(main_source);
+    main_source = NULL;
     source = NULL;
     src_len = 0;
     src_pos = 0;
@@ -269,28 +548,16 @@ int main(int argc, char **argv) {
         outfile = default_out;
     }
 
-    src_file = strdup(infile);
-    source = read_file(infile, &src_len);
+    char *file_name = strdup(infile);
+    if (!file_name) { fprintf(stderr, "c2wasm: out of memory\n"); return 1; }
+    src_file = file_name;
+    main_source = read_file(infile, &src_len);
+    source = main_source;
     src_pos = 0;
     line_num = 1;
 
-    /* Globals: 0 = _heap_ptr, 1 = __line */
-    nglobals = 2;
-
-    /* Initialize function buffers */
-    for (int i = 0; i < MAX_FUNCS; i++)
-        buf_init(&func_bufs[i].code);
-
+    compiler_state_init();
     cw_compile();
-
-    /* Check for forward-declared but undefined functions */
-    for (int i = 0; i < nsym; i++) {
-        if (syms[i].kind == SYM_FUNC && !syms[i].is_defined) {
-            fprintf(stderr, "%s: error: function '%s' declared but not defined\n",
-                    src_file ? src_file : "<input>", syms[i].name);
-            had_error = 1;
-        }
-    }
 
     int ret = 0;
 
@@ -307,14 +574,15 @@ int main(int argc, char **argv) {
     }
 
     assemble(outfile);
+    if (had_error) {
+        fprintf(stderr, "c2wasm: compilation failed\n");
+        remove(outfile);
+        ret = 1;
+    }
 
 cleanup:
-    free(source);
-    free(src_file);
-    for (int i = 0; i < MAX_FUNCS; i++) {
-        buf_free(&func_bufs[i].code);
-        free(func_bufs[i].name);
-    }
+    c2wasm_reset();
+    free(file_name);
     return ret;
 }
 

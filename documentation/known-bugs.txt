@@ -1625,6 +1625,317 @@ cases, 1500 mutants) with no reports or hangs; firmware and simulator rebuild.
     with the old header. Also checked: every import conez_api.h declares is
     one the firmware links.
 
+#186 FIXED -- c2wasm passed NULL to memcpy when a function type had no
+    parameters or no result (tools/c2wasm/assemble.c, find_or_add_ftype).
+    The length was 0, so nothing was copied and the output was never wrong,
+    but memcpy(dst, NULL, 0) is undefined in C and UBSan reported it on 116
+    of the 164 test programs -- which buried any other sanitizer report.
+    Both copies are now skipped when the count is 0, the same guard bas2wasm
+    already has. Output is byte-identical; a sanitizer build of the compiler
+    (standalone and firmware configuration) is now silent on every test and
+    example.
+
+c2wasm CODE REVIEW (2026-12-10) -- 132 findings: 7 critical, 47 high, 54
+    medium, 24 low. They are listed one by one, with mechanism, reproduction
+    and status, in documentation/c2wasm-review.txt as R1..R132. Fixes are
+    recorded below as numbered entries that name the R numbers they close,
+    and the status line of each R entry is updated to FIXED #<n>.
+
+#187 FIXED -- c2wasm preprocessor and lexer: macros that refer to
+    themselves, comments on directive lines, long macros, long names,
+    #include and #if without limits (review R1, R8, R9, R10, R13, R14, R15,
+    R42). Macro expansion used to splice the macro's text into the source
+    buffer and rescan it, with a fixed depth counter that only caught a
+    self-reference in first position; a 127-character buffer held the body.
+    The lexer now reads from a stack of inputs (the file, each #include,
+    each macro being expanded) and nothing is spliced:
+    - A macro is not expanded again inside its own expansion, as in C.
+      `#define STEP (STEP + 1)` no longer overflows the stack or compiles
+      for ever (R1): it means "the variable STEP, plus 1", or is an
+      "undefined variable" error when there is no such variable. The same
+      holds for a cycle through several macros. As a backstop a compile
+      stops after 100,000 expansions on the device (4,000,000 standalone).
+    - A comment after a directive is removed before the directive is read:
+      `#define N 100 // note` no longer comments out the rest of every line
+      that uses N, and `#if 1 // note` is true (R8, R9).
+    - A macro body may be any length (it was cut at 127 characters, in the
+      middle of a token if need be; R13). Tested with 4,000 characters.
+    - #define inside a function no longer leaves that function's locals and
+      parameters visible to the rest of the file (R10): the symbol table
+      removes a scope's variables wherever they are, and macros, which have
+      no scope, stay.
+    - #include may nest 8 deep; a header that includes itself is the error
+      `#include nested too deeply (limit 8) at "x.h": does a header include
+      itself?` instead of a compile that runs until memory is gone (R14).
+      Header guards work as usual.
+    - The #if evaluator stops at a nesting limit with `#if expression nested
+      too deeply`, and detects a macro cycle in an #if by marking the macro
+      it is evaluating, not by counting (R15).
+    - An identifier may be 63 characters, the same in the standalone and the
+      firmware build; a longer one is an error that names the limit. The
+      firmware build used to store 31 characters and compare the full name,
+      so a name of 32 or more was never found again and such a macro counted
+      as undefined in #if / #ifdef (R42). Names are no longer stored in
+      fixed arrays (the heap copy is as long as the name), which is also
+      what makes the 63 free. Struct tags and field names keep a 31-character
+      limit, now an error instead of a silent cut.
+
+#188 FIXED -- c2wasm scopes and storage: parameters and locals that leaked
+    into later functions, `static` locals, address-of, local arrays shared
+    by every call, redeclarations (review R2, R3, R5, R22, R25, R36, R37,
+    R48, R49).
+    - Function parameters are removed from the symbol table at the end of
+      the function. They used to stay for the rest of the file and hide a
+      global of the same name in every later function (R2).
+    - `static` inside a function is a static local: one object for the
+      whole run, initialised once, visible only in its block. It used to be
+      compiled as an ordinary local, set again on every call (R3).
+    - Taking the address of a local used to move the variable into memory
+      at the place in the text where the `&` stood: code before it, or a
+      loop back over it, read a different copy (R5), and `sizeof(&x)` moved
+      x into a slot that was then given back (R25). The compiler now scans
+      each file for `&name` before parsing it, and a variable whose address
+      is taken anywhere lives in memory from its declaration. A sizeof
+      operand is compiled into a scratch buffer and cannot change anything.
+    - Local arrays, local structs and address-taken locals live in a frame
+      belonging to the function call, not in one static slot per
+      declaration (R22). A function that cannot be active twice at once
+      gets a fixed frame after the globals, at no run-time cost. A function
+      on a call cycle (recursion, direct or through others) takes its frame
+      from a stack in linear memory, so each activation has its own arrays;
+      that stack is sized for 64 nested activations (at least 1 KB, at most
+      4 KB) and running out of it stops the script with a trap
+      ("unreachable executed") instead of overwriting a global. A switch that jumps past the declaration of a
+      local array or struct finds the array at its proper address (R49;
+      the base pointer used to be set at the declaration and was 0).
+    - `int a[8] = {1, 2};` zeroes the elements that are not listed, at file
+      scope and inside a function, every time the declaration is reached
+      (R22).
+    - The body of a switch is a scope (R36), and declaring the same name
+      twice in one scope is an error (`redeclaration of 'a'`, `redefinition
+      of 'g'` for two initialisers at file scope). `int x; ... int x = 5;`
+      at file scope is one variable, as in C (R48).
+    - Linear memory starts with 8 reserved bytes, so no variable or string
+      has address 0: a pointer to the first global is no longer NULL to
+      `if (p)` and to the host, and a module with no data no longer starts
+      with `_heap_ptr` = 0, which disabled the low heap (R37).
+
+#189 FIXED -- c2wasm pointer and array types (review R6, R16, R17, R18,
+    R19, R21, R23, R28, R32, R33, R44, R52, R53). The compiler tracked a
+    base type plus a "is a pointer" flag in most places, so a pointer was
+    regularly treated as the thing it points to. Every variable, field,
+    function result, cast and expression now carries a full type (up to
+    four levels of pointer and array), and loads, stores and arithmetic are
+    chosen from it:
+    - Global pointers, pointer return types, arrays of pointers and
+      pointers to pointers are 4-byte addresses. `char *gp` kept 8 bits,
+      `char *f()` returned 8 bits, `float *fp` and `void *f()` wrote an
+      invalid module, `char *names[2]` was 2 bytes long and overwrote its
+      neighbours, `**pp` was rejected (R16, R17, R19, R23, R32).
+    - A cast to a pointer type changes what the pointer points to:
+      `*(char *)p`, `((char *)p)[i]`, `(char *)p + n`, `*(float *)p` (R18).
+    - `*(p + n)`, `*(p - n)`, `*++p` and `*p++` read and write the pointee's
+      size, not always 4 bytes (R28). `p += n` and `p -= n` scale by the
+      element size like `p + n` does (R44).
+    - `&p[i]` on a pointer variable or parameter is p plus i elements; it
+      was the address of p itself plus the offset (R6).
+    - Local arrays of float, double and long long decay to a plain address;
+      a conversion instruction was emitted and the module was invalid (R21).
+    - A dereference or subscript that gives a struct or an inner array
+      gives its address, without a load: `(*p).y`, `**m`, `(*m)[i]` (R33).
+      Assigning one struct to another (`*q = *p`, `a = b`) is still not
+      supported, and is now always an error instead of a 4-byte copy.
+    - The `*` belongs to one declarator: in `int *a, b, c;` only a is a
+      pointer, for struct fields (R52) as everywhere else, and in
+      `struct node *head, *tail;` at file scope tail is a NULL pointer, not
+      a pointer to a hidden struct (R53).
+    Also new: a parameter may be written `int a[]` or `int m[2][3]` (it is
+    a pointer, as in C; this was a syntax error). Pointer comparison
+    (== != < > <= >=), which the documentation listed as unsupported, is
+    now covered by a test against clang.
+
+#190 FIXED -- c2wasm expressions and constants (review R4, R11, R20, R24,
+    R26, R27, R29, R30, R31, R35, R39, R43, R45, R46, R47).
+    - The constant folder kept positions into "the code buffer" while the
+      parser switched buffers (a ternary's branches, a for-loop increment,
+      a sizeof operand), and replaced operands with constants from the
+      wrong buffer (R4). Each fold slot now records the buffer it
+      describes and counts only while that buffer is current and the
+      constant is still the last thing in it.
+    - Folding follows the C types of the operands: an unsigned constant
+      is zero-extended when it meets a 64-bit or floating operand (R29), and
+      LLONG_MIN / -1, LLONG_MIN % -1 and INT_MIN / -1 are not folded (the
+      compiler died with SIGFPE; R31, R35). Such a division is left for run
+      time, where it traps, and is "must be a constant expression" in a
+      case label or array size.
+    - A `const` integer at file scope is a typed constant, not a text macro
+      holding its 32-bit value: `const unsigned int BIG = 0x80000000` is
+      positive, a 64-bit const keeps 64 bits, and the name follows the
+      scope rules (R11). It can still be used as an array size and in a
+      case label.
+    - A global integer initialised with a floating constant gets the
+      converted value (`int g = 2.7;` is 2, was 0; R24).
+    - if / while / for / ?: / ! / && / || compare their operand with zero in
+      its own type. They used to convert it to int first, so 0.5 was false
+      and 0x100000000 was false (R27).
+    - `a[i] = b[j] = v`, `*p = *q = v` and `s.x = t.y = v` store to every
+      target (only the rightmost was written; R26).
+    - ++ and -- on a char or unsigned char wrap at 8 bits (R20).
+    - The result of && and || is an int whatever the operands were
+      (`1 + (a && p)` was scaled like pointer arithmetic; R30). A shift has
+      the type of its left operand (R46). The type of a string literal and
+      of a cast is recorded like any other, and nothing about expression
+      types is carried from one compile to the next (R39).
+    - sizeof gives the size of the whole array, struct, array field or
+      string literal, and its type is unsigned (R45).
+    - Using the value of a void function, or a struct where a number is
+      needed, is an error (`a void expression has no value`, `a struct
+      cannot be an operand (use its fields)`); it used to write a module
+      that failed validation, with exit status 0 (R47). A function name
+      used as a value, or assigned to, is an error too (`'f' is a function,
+      not a variable (function pointers are not supported)`); it used to
+      emit nothing at all (R43).
+
+#191 FIXED -- c2wasm statements and initialisers (review R12, R34, R50).
+    - switch no longer reads its body twice. The old compiler pre-scanned
+      the body for case labels when there was a default, running the
+      preprocessor a second time and taking `strtol` of the raw macro text
+      for a label, so `case LIMIT:` with `#define LIMIT (BASE + 2)` was
+      case 0 (R12). Labels are now parsed once, as constant expressions,
+      where they stand. default may be anywhere, the switch value may be
+      64-bit, and fall-through works as before.
+    - `continue` in a do-while goes to the loop condition. It went to the
+      top of the body, so the condition was never tested (R34).
+    - An initialiser list on an array of structs sets the right fields
+      (R50). The list was stored as if the array were int[]; struct
+      initialisers were documented as unsupported but not rejected. They
+      are now supported: nested braces or one flat list, `.field =` and
+      `[index] =` designators, strings for char-array fields, anything not
+      listed is zero.
+
+#192 FIXED -- c2wasm on the device: the parser no longer overruns the 8 KB
+    ShellTask stack, and deep nesting or a huge array is an error on every
+    build (review R7, R40, R41). NOT RUN ON A CONE: the device figures come
+    from the frame sizes in the built firmware and a desktop model of the
+    call chain.
+    - Frames (R7). `compile x.c` runs the parser on the shell's 8192-byte
+      stack, of which about 7 KB is free when the compiler is entered.
+      parse_stmt had a 1072-byte frame and recursed twice per braced level,
+      parse_local_decl 1312 bytes, the unary-expression parser 544,
+      peek_token put two 1 KB buffers on the stack: the checked-in example
+      hsv_rainbow.c needed 8.2 KB in the model. The statement parser is now
+      one small function per statement kind (parse_stmt 32 bytes), a type
+      is 16 bytes instead of 44, token text lives in two buffers off the
+      stack,
+      error messages are formatted into a heap queue and printed between
+      top-level declarations, and `else if` chains are a loop. In the model
+      no test or example needs more than 2.4 KB.
+    - A real limit (R7, R40). The shell tells the compiler where its stack
+      ends (cw_stack_floor in commands.cpp), and each recursion point in the
+      parser and the #if evaluator checks that 3 KB is left before going
+      deeper; if not, the compile ends with `code nested too deeply for the
+      compiler's stack here` instead of a crash. Independent of that, on
+      every build: expressions nest 24 deep on the device (200 standalone),
+      statements 40 (200), #if expressions 16 (200), struct definitions
+      inside struct definitions 4. In practice that is 10 nested
+      parentheses or calls and 19 nested braced if/for/while on the device
+      (98 and 99 standalone); an else-if chain can be any length. Before,
+      nothing was limited and the desktop compiler and the simulator
+      crashed on deeply nested input.
+    - No leak when the compile is cut short. In the firmware build a fatal
+      error (too many symbols, functions or locals, nesting too deep) is
+      a longjmp out of the compiler. Buffers that only a C local points to
+      at that moment -- a macro body being defined, a function's name, the
+      code buffers swapped out while a for-loop increment or a nested
+      sizeof is compiled -- are registered with cw_hold() and freed by
+      c2wasm_reset(). Each such error was run under LeakSanitizer in the
+      firmware configuration. (The out-of-memory path itself is review
+      R70, still open.)
+    - Sizes (R41). Array dimensions and their product are checked: 1 to
+      24576 elements and bytes. `int a[1000000000]` and
+      `char g[20000][20000]` are errors; they used to overflow int and end
+      in a memset of 2 GB or a one-element array. Everything a program
+      keeps in fixed memory (globals, static locals, strings, frames and
+      the recursion stack) must fit below 0x7000, or the error is `globals
+      and local arrays need N bytes of memory, the limit is 28672`.
+
+#193 FIXED -- c2wasm declared cue_elapsed() as returning i32; the firmware
+    and the simulator link it as returning i64 (tools/c2wasm/imports.c;
+    review R38). Any C program that called it failed to load ("no match
+    for import signature"). conez_api.h, bas2wasm and the hosts already
+    agreed on i64. Test: rv_cue_elapsed.c.
+
+#194 FIXED -- wasm3 wrote outside its compile-time tables for valid
+    modules (firmware/lib/wasm3/src/m3_compile.c and the simulator's copy
+    in simulator/conez/thirdparty/wasm3/source; review R51, R54). Three
+    defects, all of them also in stock wasm3:
+    - ResolveBlockResults moved the top block result into the register
+      without counting it as done, so the copies of the remaining results
+      started one stack entry too low. On a branch out of a nested block
+      that entry is an unrelated value, and it was copied to "slot" 60002:
+      a write 240 KB past the value stack (heap overflow under ASan, a
+      segfault in the simulator). clang -O2 produces such code; no c2wasm
+      module was seen to (R51, first form).
+    - A 64-bit value occupies two slots and only the first was counted
+      when the value was referenced twice, so the second was handed out
+      again while still live: one wrong number in the output, no crash
+      (R51, second form; c2wasm output can reach this one).
+    - The slot for a call's result was marked without a check against the
+      slot table. The device builds wasm3 with 128 slots per function (the
+      desktop with 4000), so a function with many locals and a nested call
+      wrote past M3Compilation.m3Slots: a local silently changed value, or
+      the runtime crashed when it was freed (R54). This now fails with
+      wasm3's own "compiling function overran its stack height limit".
+    So that the limit is reported for what it is, the loader no longer
+    treats a setup() or loop() that wasm3 could not compile as missing:
+    `wasm: cannot compile setup(): <reason>` and the program does not start
+    (wasm_wrapper.cpp, sim_wasm_runtime.cpp; before, "no entry point", or
+    loop() ran without setup()). In practice the device limit is roughly 60
+    int/float locals or 30 double/long long locals in one function, less
+    what its deepest expression needs. Checked with a host build of the
+    firmware runtime using the device's limits, with and without
+    sanitizers; not on a cone.
+
+#195 CHANGED -- c2wasm: what is different for an existing program after
+    #187-#192, apart from the bugs being gone.
+    - Memory layout. Addresses 0-7 are reserved. Then global arrays and
+      structs, globals whose address is taken, static locals and strings;
+      then the frames; then, only if the program recurses, the frame stack;
+      then the heap. A scalar global whose address is never taken is still
+      a WASM global and costs no memory access. See "Memory Layout" in
+      documentation/c2wasm.txt.
+    - Local arrays and structs no longer count against the 4 KB (device) /
+      16 KB data buffer; only globals, static locals and strings do.
+    - Things that were accepted and are now errors: an identifier over 63
+      characters; a struct field or tag over 31; the same name declared
+      twice in a scope; using a void value; a struct used as a number;
+      struct assignment in every form; a function name used as a value; a
+      case label that is not a constant; case or default outside a switch.
+    - `&x` on a scalar is found by scanning the file for `&x` before it is
+      compiled. Two forms escape the scan and are errors that say so: the
+      variable named through a macro (`#define V counter` ... `&V`), and a
+      `&x` that is in a file included after x was declared.
+    - sizeof is unsigned: `sizeof(x) - 5 < 0` is false, as in C.
+    - malloc, calloc and realloc return `void *`, which converts to any
+      pointer type: `p = malloc(n)` needs no cast. (Assigning any other
+      integer expression to a pointer variable still needs one.)
+    - Local arrays are cleared and initialised with the bulk-memory
+      instruction memory.fill, which the firmware's wasm3 has (clang
+      modules are built with -mbulk-memory already). A .wasm built by the
+      new c2wasm needs a host with it.
+    - The output is not byte-identical to before for any program;
+      test/baseline was regenerated. New tests: 15 test/rv_*.c (run
+      against clang by `make diff`) and 18 more reject_*.c.
+    Verified on the final sources: `make test` 201 passed, `make
+    test-runtime` 105 passed, `make diff` 127 agree / 0 differ, every
+    critical and high reproduction re-run, the normal and the
+    firmware-configuration compiler clean under ASan+UBSan on every test,
+    example and reproduction, 9,200 generated programs compared with
+    clang (two exceptions, neither a c2wasm fault: one program nested
+    deeper than the 200-level limit, one where clang -O2 and clang -O0
+    disagree), both firmware targets and the simulator built. Not run on
+    a cone.
+
 STILL OPEN / by design:
     - sscanf of an integer too large for an int differs between the device
       and the simulator/fwhost: the host formatter hands each field to the C

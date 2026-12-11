@@ -2,141 +2,101 @@
  * expr.c — precedence-climbing expression parser for c2wasm
  *
  * Full C operator precedence with 15 levels.
- * Returns the CType of the resulting expression on the WASM stack.
+ * Each parse function returns the CType of the value it left on the wasm
+ * stack; the full type (pointer depth, array sizes, struct id) of the most
+ * recent expression is in ex_type.
+ *
+ * Lvalues are "pending": parsing `x`, `a[i]`, `*p` or `s.f` does not load
+ * anything. It records in `lv` where the object is (for a computed lvalue
+ * its address is on the stack) and the caller then says what it wants:
+ * rvalue() loads the value, an assignment stores to it, `&` takes the
+ * address, ++/-- do both. Every kind of lvalue therefore goes through the
+ * same load and store code with the same, complete, type.
  */
 #include "c2wasm.h"
 
+static CType unary_lv(void);
 static CType unary_expr(void);
-static CType postfix_expr(void);
-static CType primary_expr(void);
 static CType prec_expr(int min_prec);
 static CType prec_expr_tail(CType left, int min_prec);
-static int ctype_sizeof(CType ct);
-static void emit_sym_load(Symbol *sym);
-static void emit_sym_store(Symbol *sym);
+static CType assignment_lv(void);
+static CType expr_lv(void);
 
-/* Track the last variable symbol accessed for postfix ++/-- */
-static Symbol *last_var_sym = NULL;
+/* ---- Expression state ---- */
 
-/* Lvalue tracking for assignment to array elements/pointers */
-static int lvalue_addr_local = -1;  /* Local holding address for complex lvalue, or -1 */
-static CType lvalue_type = CT_INT;  /* Type of the lvalue */
+/* Full type of the most recent expression. Arrays are not decayed here, so
+ * sizeof sees the whole object; users call type_decay() when they want the
+ * pointer. */
+static TypeInfo ex_type;
 
-/* Lightweight expression pointer metadata (side-channel alongside CType). */
-static int expr_last_is_ptr = 0;
-static int expr_last_elem_size = 4;
-static int expr_last_has_type = 0;
-static TypeInfo expr_last_type;
+enum {
+    LV_NONE,    /* not an lvalue: the value is on the stack */
+    LV_LOCAL,   /* variable held in a wasm local (lv.sym) */
+    LV_GLOBAL,  /* variable held in a wasm global (lv.sym) */
+    LV_ABS,     /* variable at a fixed address (lv.sym->mem_off) */
+    LV_FRAME,   /* variable in the function's frame (lv.sym->mem_off) */
+    LV_ADDR,    /* object whose address is on the stack */
+};
 
-static void expr_set_scalar_type(CType ct) {
-    expr_last_has_type = 1;
-    expr_last_type = type_base(ct);
-    expr_last_is_ptr = 0;
-    expr_last_elem_size = ctype_sizeof(ct);
+typedef struct {
+    int kind;
+    Symbol *sym;        /* the variable for LV_LOCAL / LV_ABS / LV_FRAME */
+    TypeInfo type;
+    int is_const;
+} LValue;
+
+static LValue lv;
+static int expr_depth;
+
+/* When an expression's value turns out not to be needed, the code that
+ * kept it can be undone instead of adding a `drop`: see cw_discard(). */
+static struct {
+    Buf *buf;
+    int end;            /* valid only while buf->len == end */
+    int cut_pos, cut_len;   /* bytes to remove from the middle */
+    int tail;           /* bytes to remove from the end */
+    int patch_pos;      /* local.tee here becomes local.set (-1: none) */
+} hint;
+
+static void lv_clear(void) {
+    lv.kind = LV_NONE;
+    lv.sym = NULL;
+    lv.is_const = 0;
 }
 
-static int ctype_sizeof(CType ct) {
-    if (ct == CT_CHAR || ct == CT_UCHAR) return 1;
-    if (ct == CT_LONG_LONG || ct == CT_ULONG_LONG || ct == CT_DOUBLE) return 8;
-    return 4;
+void cw_code_swapped(void) {
+    fold_reset();
+    hint.buf = NULL;
 }
 
-static void emit_mem_store_for_ctype(CType ct) {
-    if (ct == CT_LONG_LONG || ct == CT_ULONG_LONG) {
-        emit_op(OP_I64_STORE); buf_uleb(CODE, 3); buf_uleb(CODE, 0);
-    } else if (ct == CT_DOUBLE) {
-        emit_op(OP_F64_STORE); buf_uleb(CODE, 3); buf_uleb(CODE, 0);
-    } else if (ct == CT_FLOAT) {
-        emit_op(OP_F32_STORE); buf_uleb(CODE, 2); buf_uleb(CODE, 0);
-    } else if (ct == CT_CHAR || ct == CT_UCHAR) {
-        emit_op(OP_I32_STORE8); buf_uleb(CODE, 0); buf_uleb(CODE, 0);
-    } else {
-        emit_op(OP_I32_STORE); buf_uleb(CODE, 2); buf_uleb(CODE, 0);
-    }
+void expr_init(void) {
+    ex_type = type_base(CT_INT);
+    lv_clear();
+    lv.type = ex_type;
+    expr_depth = 0;
+    cw_code_swapped();
 }
 
-static void emit_mem_load_for_ctype(CType ct) {
-    if (ct == CT_LONG_LONG || ct == CT_ULONG_LONG) {
-        emit_op(OP_I64_LOAD); buf_uleb(CODE, 3); buf_uleb(CODE, 0);
-    } else if (ct == CT_DOUBLE) {
-        emit_op(OP_F64_LOAD); buf_uleb(CODE, 3); buf_uleb(CODE, 0);
-    } else if (ct == CT_FLOAT) {
-        emit_op(OP_F32_LOAD); buf_uleb(CODE, 2); buf_uleb(CODE, 0);
-    } else if (ct == CT_CHAR) {
-        emit_op(OP_I32_LOAD8_S); buf_uleb(CODE, 0); buf_uleb(CODE, 0);
-    } else if (ct == CT_UCHAR) {
-        emit_op(OP_I32_LOAD8_U); buf_uleb(CODE, 0); buf_uleb(CODE, 0);
-    } else {
-        emit_op(OP_I32_LOAD); buf_uleb(CODE, 2); buf_uleb(CODE, 0);
-    }
+TypeInfo cw_expr_type(void) { return ex_type; }
+
+static CType set_scalar(CType ct) {
+    ex_type = type_base(ct);
+    return ct;
 }
 
-static void ensure_local_mem_backed(Symbol *sym) {
-    if (!sym || sym->kind != SYM_LOCAL) return;
-    if (sym->is_mem_backed) return;
-    int sz = ctype_sizeof(sym->ctype);
-    int align = (sz >= 8) ? 8 : (sz >= 4 ? 4 : 1);
-    sym->mem_off = add_data_zeros(sz, align);
-    /* Initialize spill slot from current local value */
-    emit_i32_const(sym->mem_off);
-    emit_local_get(sym->idx);
-    emit_mem_store_for_ctype(sym->ctype);
-    sym->is_mem_backed = 1;
+static CW_NOINLINE void depth_fatal(void) {
+    cw_fatal("%s:%d: error: expression nested too deeply (limit %d)\n",
+             src_file ? src_file : "<input>", line_num, CW_MAX_EXPR_DEPTH);
 }
 
-static void emit_sym_store_and_reload(Symbol *sym) {
-    if (!sym) return;
-    if (sym->kind == SYM_LOCAL) {
-        if (sym->is_mem_backed) {
-            int tmp = alloc_local(ctype_to_wasm(sym->ctype));
-            emit_local_tee(tmp);
-            emit_i32_const(sym->mem_off);
-            emit_local_get(tmp);
-            emit_mem_store_for_ctype(sym->ctype);
-        } else {
-            emit_local_tee(sym->idx);
-        }
-        return;
-    }
-
-    if (sym->kind == SYM_GLOBAL) {
-        if (sym->is_mem_backed) {
-            int tmp = alloc_local(ctype_to_wasm(sym->ctype));
-            emit_local_tee(tmp);
-            emit_i32_const(sym->mem_off);
-            emit_local_get(tmp);
-            emit_mem_store_for_ctype(sym->ctype);
-        } else {
-            emit_global_set(sym->idx);
-            emit_global_get(sym->idx);
-        }
-    }
+void cw_emit_zero(CType t) {
+    if (t == CT_DOUBLE) emit_f64_const(0.0);
+    else if (t == CT_FLOAT) emit_f32_const(0.0f);
+    else if (ctype_is_i64(t)) emit_i64_const(0);
+    else emit_i32_const(0);
 }
 
-/* Helper to emit store to lvalue */
-static void emit_lvalue_store(CType rhs_type) {
-    if (last_var_sym) {
-        /* Simple variable */
-        emit_coerce(rhs_type, last_var_sym->ctype);
-        emit_sym_store_and_reload(last_var_sym);
-    } else if (lvalue_addr_local >= 0) {
-        /* Complex lvalue (array element, dereferenced pointer) */
-        /* Stack: [rhs_value] */
-        int tmp = alloc_local(ctype_to_wasm(rhs_type));
-        emit_local_set(tmp);              /* save rhs */
-        emit_local_get(lvalue_addr_local); /* push addr */
-        emit_local_get(tmp);              /* push rhs */
-        /* Stack: [address, rhs_value] */
-        emit_coerce(rhs_type, lvalue_type);
-        /* Store */
-        emit_mem_store_for_ctype(lvalue_type);
-        /* Reload value for result */
-        emit_local_get(lvalue_addr_local);
-        emit_mem_load_for_ctype(lvalue_type);
-    }
-}
-
-/* Promote two operands to a common type (C unsigned promotion rules) */
+/* Promote two operands to a common type (C usual arithmetic conversions) */
 static CType promote(CType a, CType b) {
     if (a == CT_DOUBLE || b == CT_DOUBLE) return CT_DOUBLE;
     if (a == CT_FLOAT  || b == CT_FLOAT)  return CT_FLOAT;
@@ -146,7 +106,22 @@ static CType promote(CType a, CType b) {
     return CT_INT;
 }
 
-/* ---- Constant folding ---- */
+/* ================================================================
+ *  Constants and constant folding
+ * ================================================================ */
+
+static int fold_kind(CType t) {
+    if (t == CT_DOUBLE) return 4;
+    if (t == CT_FLOAT) return 3;
+    if (ctype_is_i64(t)) return 2;
+    return 1;
+}
+
+/* Is the instruction at the very end of the code a constant? Then it is
+ * the value on top of the stack, and fold_b describes it. */
+static int tail_is_const(void) {
+    return fold_b.valid && fold_b.buf == CODE && fold_b.buf_end == CODE->len;
+}
 
 static int fold_slots_adjacent(void) {
     return fold_a.valid && fold_b.valid &&
@@ -155,172 +130,763 @@ static int fold_slots_adjacent(void) {
            fold_b.buf_end == CODE->len;
 }
 
-static double fold_slot_as_double(const FoldSlot *s) {
+/* The value of a constant slot, read as a value of C type `t`. The slot
+ * only knows its wasm type; the signedness comes from the C type. */
+static ConstVal slot_value(const FoldSlot *s, CType t) {
+    ConstVal v;
+    v.ct = t;
+    v.i = 0;
+    v.f = 0.0;
     switch (s->valid) {
-    case 1: return (double)s->ival32;
-    case 2: return (double)s->ival64;
-    case 3: return (double)s->fval32;
-    case 4: return s->fval64;
+    case 1: v.i = ctype_is_unsigned(t) ? (int64_t)(uint32_t)s->ival32 : (int64_t)s->ival32; break;
+    case 2: v.i = s->ival64; break;
+    case 3: v.f = (double)s->fval32; break;
+    case 4: v.f = s->fval64; break;
     }
-    return 0.0;
+    return v;
 }
 
-static int64_t fold_slot_as_i64(const FoldSlot *s) {
-    switch (s->valid) {
-    case 1: return (int64_t)s->ival32;
-    case 2: return s->ival64;
-    case 3: return (int64_t)s->fval32;
-    case 4: return (int64_t)s->fval64;
+static void emit_const_val(const ConstVal *v) {
+    if (v->ct == CT_DOUBLE) emit_f64_const(v->f);
+    else if (v->ct == CT_FLOAT) emit_f32_const((float)v->f);
+    else if (ctype_is_i64(v->ct)) emit_i64_const(v->i);
+    else emit_i32_const((int32_t)v->i);
+}
+
+/* Convert a constant to another scalar type, with the same result the
+ * wasm conversion instruction would give at run time. Returns 0 when the
+ * conversion is not defined (float out of the integer's range, NaN): that
+ * one is left to trap at run time. */
+static int const_convert(ConstVal *v, CType to) {
+    CType from = v->ct;
+    int from_float = ctype_is_float(from);
+    if (to == CT_CONST_STR) to = CT_INT;
+    if (to == CT_FLOAT || to == CT_DOUBLE) {
+        if (!from_float) {
+            if (to == CT_FLOAT)
+                v->f = (from == CT_ULONG_LONG) ? (double)(float)(uint64_t)v->i : (double)(float)v->i;
+            else
+                v->f = (from == CT_ULONG_LONG) ? (double)(uint64_t)v->i : (double)v->i;
+        } else if (to == CT_FLOAT) {
+            v->f = (double)(float)v->f;
+        }
+        v->i = 0;
+        v->ct = to;
+        return 1;
     }
-    return 0;
+    if (from_float) {
+        double d = v->f;
+        if (d != d) return 0;
+        if (to == CT_UINT || to == CT_UCHAR) {
+            if (!(d > -1.0 && d < 4294967296.0)) return 0;
+            v->i = (int64_t)(uint32_t)d;
+        } else if (to == CT_ULONG_LONG) {
+            if (!(d > -1.0 && d < 18446744073709551616.0)) return 0;
+            v->i = (int64_t)(uint64_t)d;
+        } else if (to == CT_LONG_LONG) {
+            if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0)) return 0;
+            v->i = (int64_t)d;
+        } else {
+            if (!(d > -2147483649.0 && d < 2147483648.0)) return 0;
+            v->i = (int64_t)(int32_t)d;
+        }
+    }
+    switch (to) {
+    case CT_CHAR:      v->i = (int64_t)(int8_t)(uint8_t)v->i; break;
+    case CT_UCHAR:     v->i = (int64_t)(uint8_t)v->i; break;
+    case CT_UINT:      v->i = (int64_t)(uint32_t)v->i; break;
+    case CT_LONG_LONG:
+    case CT_ULONG_LONG: break;
+    default:           v->i = (int64_t)(int32_t)(uint32_t)v->i; break;
+    }
+    v->f = 0.0;
+    v->ct = to;
+    return 1;
 }
 
-/* True if the just-parsed expression compiled down to exactly one integer
- * constant equal to 0 (i.e. a null pointer constant: `p = 0;` is legal,
- * `p = 100;` is not). fold_b holds the newest emitted constant; it must be
- * the tail of CODE for it to represent the whole RHS. */
-static int last_expr_is_const_zero(void) {
-    return (fold_b.valid == 1 || fold_b.valid == 2)
-        && fold_b.buf == CODE
-        && fold_b.buf_end == CODE->len
-        && fold_slot_as_i64(&fold_b) == 0;
+/* Replace the constant at the end of the code with another one, keeping
+ * the two older fold slots so an enclosing operator can still fold. */
+static void replace_tail_const(const ConstVal *v) {
+    FoldSlot p = fold_p, a = fold_a;
+    CODE->len = fold_b.buf_start;
+    fold_b.valid = 0;
+    emit_const_val(v);
+    fold_p = p;
+    fold_a = a;
 }
 
-/* Replace two adjacent constants in CODE with a single folded constant.
- * Returns 1 on success (op is consumed), 0 if not foldable.
- * *out_result is set to the wasm-stack type of the folded value.
- *
- * On a successful fold, fold_p slides into fold_a so an enclosing op can
- * continue folding against the predecessor literal. */
-static int try_fold_binop(int op, CType *out_result) {
+/* Convert the value on top of the stack from one type to another. */
+void cw_coerce(CType from, CType to) {
+    if (from == to) return;
+    if (to == CT_VOID) return;
+    if (from == CT_VOID) {
+        error_at("a void expression has no value");
+        cw_emit_zero(to);
+        return;
+    }
+    if (from == CT_STRUCT || to == CT_STRUCT) {
+        error_at("a struct cannot be used as, or converted to, a scalar value");
+        return;
+    }
+    if (tail_is_const()) {
+        ConstVal v = slot_value(&fold_b, from);
+        if (const_convert(&v, to)) {
+            replace_tail_const(&v);
+            return;
+        }
+    }
+    emit_coerce(from, to);
+}
+
+/* Operands `left` (below) and `right` (top) are on the stack: convert them
+ * to lto and rto. */
+static void coerce_pair(CType left, CType lto, CType right, CType rto) {
+    int lconv = (left != lto) && (ctype_to_wasm(left) != ctype_to_wasm(lto) ||
+                                  lto == CT_CHAR || lto == CT_UCHAR);
+    if (!lconv) {
+        cw_coerce(right, rto);
+        return;
+    }
+    if (left == CT_VOID || left == CT_STRUCT || right == CT_VOID || right == CT_STRUCT) {
+        cw_coerce(left, lto);       /* reports the error */
+        return;
+    }
+    if (fold_slots_adjacent()) {
+        /* two constants: convert both at compile time */
+        ConstVal a = slot_value(&fold_a, left);
+        ConstVal b = slot_value(&fold_b, right);
+        if (const_convert(&a, lto) && const_convert(&b, rto)) {
+            FoldSlot p = fold_p;
+            CODE->len = fold_a.buf_start;
+            fold_reset();
+            fold_b = p;
+            emit_const_val(&a);
+            emit_const_val(&b);
+            return;
+        }
+    }
+    int tmp = cw_tmp_get(ctype_to_wasm(right));
+    emit_local_set(tmp);
+    cw_coerce(left, lto);
+    emit_local_get(tmp);
+    cw_tmp_put(tmp);
+    cw_coerce(right, rto);
+}
+
+/* Fold `a op b` where both operands are constants of type `ty` (already
+ * converted). Returns 1 and sets *out to the result type on success. */
+static int try_fold_binop(int op, CType ty, CType *out) {
     if (!fold_slots_adjacent()) return 0;
+    int kind = fold_kind(ty);
+    if (fold_a.valid != kind || fold_b.valid != kind) return 0;
 
-    CType result = *out_result;
-    int is_float = (result == CT_FLOAT || result == CT_DOUBLE);
-    int is_i64 = (result == CT_LONG_LONG || result == CT_ULONG_LONG);
-    int is_unsigned = ctype_is_unsigned(result);
+    int uns = ctype_is_unsigned(ty);
     int is_cmp = (op == TOK_EQ || op == TOK_NE || op == TOK_LT ||
                   op == TOK_GT || op == TOK_LE || op == TOK_GE);
-    int is_bitwise = (op == TOK_AMP || op == TOK_PIPE || op == TOK_CARET ||
-                      op == TOK_LSHIFT || op == TOK_RSHIFT);
+    ConstVal r;
+    r.ct = is_cmp ? CT_INT : ty;
+    r.i = 0;
+    r.f = 0.0;
 
-    /* Bitwise ops only valid on integer operands. If either slot is a float
-     * literal, abort — the existing path will emit explicit truncations. */
-    if (is_bitwise && (fold_a.valid >= 3 || fold_b.valid >= 3)) return 0;
-
-    /* Decide everything before touching CODE so we can bail with no side effects. */
-    enum { OUT_I32, OUT_I64, OUT_F32, OUT_F64 } out_kind = OUT_I32;
-    int32_t r32 = 0;
-    int64_t r64 = 0;
-    float   rf32 = 0;
-    double  rf64 = 0;
-
-    if (is_float && !is_bitwise) {
-        if (op == TOK_PERCENT) return 0;  /* fmod() not available at compile time */
-        double a = fold_slot_as_double(&fold_a);
-        double b = fold_slot_as_double(&fold_b);
-        double rd = 0.0;
+    if (kind >= 3) {
+        double a = (kind == 3) ? (double)fold_a.fval32 : fold_a.fval64;
+        double b = (kind == 3) ? (double)fold_b.fval32 : fold_b.fval64;
+        double d = 0.0;
         switch (op) {
-        case TOK_PLUS:  rd = a + b; break;
-        case TOK_MINUS: rd = a - b; break;
-        case TOK_STAR:  rd = a * b; break;
-        case TOK_SLASH: if (b == 0.0) return 0; rd = a / b; break;
-        case TOK_EQ: r32 = (a == b); out_kind = OUT_I32; break;
-        case TOK_NE: r32 = (a != b); out_kind = OUT_I32; break;
-        case TOK_LT: r32 = (a <  b); out_kind = OUT_I32; break;
-        case TOK_GT: r32 = (a >  b); out_kind = OUT_I32; break;
-        case TOK_LE: r32 = (a <= b); out_kind = OUT_I32; break;
-        case TOK_GE: r32 = (a >= b); out_kind = OUT_I32; break;
-        default: return 0;
+        case TOK_PLUS:  d = a + b; break;
+        case TOK_MINUS: d = a - b; break;
+        case TOK_STAR:  d = a * b; break;
+        case TOK_SLASH: if (b == 0.0) return 0; d = a / b; break;
+        case TOK_EQ: r.i = (a == b); break;
+        case TOK_NE: r.i = (a != b); break;
+        case TOK_LT: r.i = (a <  b); break;
+        case TOK_GT: r.i = (a >  b); break;
+        case TOK_LE: r.i = (a <= b); break;
+        case TOK_GE: r.i = (a >= b); break;
+        default: return 0;      /* %, bitwise: not defined on floats */
         }
-        if (!is_cmp) {
-            if (result == CT_DOUBLE) { rf64 = rd; out_kind = OUT_F64; }
-            else                     { rf32 = (float)rd; out_kind = OUT_F32; }
-        }
-    } else if (is_i64) {
-        int64_t va = fold_slot_as_i64(&fold_a);
-        int64_t vb = fold_slot_as_i64(&fold_b);
+        /* + - * / in double and rounded once to float is the correctly
+         * rounded float result */
+        if (!is_cmp) r.f = (kind == 3) ? (double)(float)d : d;
+    } else if (kind == 2) {
+        int64_t va = fold_a.ival64, vb = fold_b.ival64;
+        uint64_t ua = (uint64_t)va, ub = (uint64_t)vb;
         switch (op) {
-        case TOK_PLUS:   r64 = (int64_t)((uint64_t)va + (uint64_t)vb); out_kind = OUT_I64; break;
-        case TOK_MINUS:  r64 = (int64_t)((uint64_t)va - (uint64_t)vb); out_kind = OUT_I64; break;
-        case TOK_STAR:   r64 = (int64_t)((uint64_t)va * (uint64_t)vb); out_kind = OUT_I64; break;
+        case TOK_PLUS:   r.i = (int64_t)(ua + ub); break;
+        case TOK_MINUS:  r.i = (int64_t)(ua - ub); break;
+        case TOK_STAR:   r.i = (int64_t)(ua * ub); break;
         case TOK_SLASH:
             if (vb == 0) return 0;
-            r64 = is_unsigned ? (int64_t)((uint64_t)va / (uint64_t)vb) : (va / vb);
-            out_kind = OUT_I64; break;
+            if (uns) r.i = (int64_t)(ua / ub);
+            else if (va == INT64_MIN && vb == -1) return 0;   /* overflow: traps at run time */
+            else r.i = va / vb;
+            break;
         case TOK_PERCENT:
             if (vb == 0) return 0;
-            r64 = is_unsigned ? (int64_t)((uint64_t)va % (uint64_t)vb) : (va % vb);
-            out_kind = OUT_I64; break;
-        case TOK_AMP:    r64 = va & vb; out_kind = OUT_I64; break;
-        case TOK_PIPE:   r64 = va | vb; out_kind = OUT_I64; break;
-        case TOK_CARET:  r64 = va ^ vb; out_kind = OUT_I64; break;
-        case TOK_LSHIFT: r64 = (int64_t)((uint64_t)va << (vb & 63)); out_kind = OUT_I64; break;
+            if (uns) r.i = (int64_t)(ua % ub);
+            else if (vb == -1) r.i = 0;                       /* also INT64_MIN % -1 */
+            else r.i = va % vb;
+            break;
+        case TOK_AMP:    r.i = va & vb; break;
+        case TOK_PIPE:   r.i = va | vb; break;
+        case TOK_CARET:  r.i = va ^ vb; break;
+        case TOK_LSHIFT: r.i = (int64_t)(ua << (ub & 63)); break;
         case TOK_RSHIFT:
-            r64 = is_unsigned ? (int64_t)((uint64_t)va >> (vb & 63)) : (va >> (vb & 63));
-            out_kind = OUT_I64; break;
-        case TOK_EQ: r32 = (va == vb); out_kind = OUT_I32; break;
-        case TOK_NE: r32 = (va != vb); out_kind = OUT_I32; break;
-        case TOK_LT: r32 = is_unsigned ? ((uint64_t)va <  (uint64_t)vb) : (va <  vb); out_kind = OUT_I32; break;
-        case TOK_GT: r32 = is_unsigned ? ((uint64_t)va >  (uint64_t)vb) : (va >  vb); out_kind = OUT_I32; break;
-        case TOK_LE: r32 = is_unsigned ? ((uint64_t)va <= (uint64_t)vb) : (va <= vb); out_kind = OUT_I32; break;
-        case TOK_GE: r32 = is_unsigned ? ((uint64_t)va >= (uint64_t)vb) : (va >= vb); out_kind = OUT_I32; break;
+            if (uns) r.i = (int64_t)(ua >> (ub & 63));
+            else r.i = (va < 0) ? ~((~va) >> (ub & 63)) : (va >> (ub & 63));
+            break;
+        case TOK_EQ: r.i = (va == vb); break;
+        case TOK_NE: r.i = (va != vb); break;
+        case TOK_LT: r.i = uns ? (ua <  ub) : (va <  vb); break;
+        case TOK_GT: r.i = uns ? (ua >  ub) : (va >  vb); break;
+        case TOK_LE: r.i = uns ? (ua <= ub) : (va <= vb); break;
+        case TOK_GE: r.i = uns ? (ua >= ub) : (va >= vb); break;
         default: return 0;
         }
     } else {
-        /* i32 result */
-        int32_t a32 = (int32_t)fold_slot_as_i64(&fold_a);
-        int32_t b32 = (int32_t)fold_slot_as_i64(&fold_b);
+        int32_t va = fold_a.ival32, vb = fold_b.ival32;
+        uint32_t ua = (uint32_t)va, ub = (uint32_t)vb;
+        int32_t v = 0;
         switch (op) {
-        case TOK_PLUS:   r32 = (int32_t)((uint32_t)a32 + (uint32_t)b32); break;
-        case TOK_MINUS:  r32 = (int32_t)((uint32_t)a32 - (uint32_t)b32); break;
-        case TOK_STAR:   r32 = (int32_t)((uint32_t)a32 * (uint32_t)b32); break;
+        case TOK_PLUS:   v = (int32_t)(ua + ub); break;
+        case TOK_MINUS:  v = (int32_t)(ua - ub); break;
+        case TOK_STAR:   v = (int32_t)(ua * ub); break;
         case TOK_SLASH:
-            if (b32 == 0) return 0;
-            if (!is_unsigned && a32 == (int32_t)0x80000000 && b32 == -1) return 0;
-            r32 = is_unsigned ? (int32_t)((uint32_t)a32 / (uint32_t)b32) : (a32 / b32);
+            if (vb == 0) return 0;
+            if (uns) v = (int32_t)(ua / ub);
+            else if (va == INT32_MIN && vb == -1) return 0;
+            else v = va / vb;
             break;
         case TOK_PERCENT:
-            if (b32 == 0) return 0;
-            if (!is_unsigned && a32 == (int32_t)0x80000000 && b32 == -1) return 0;
-            r32 = is_unsigned ? (int32_t)((uint32_t)a32 % (uint32_t)b32) : (a32 % b32);
+            if (vb == 0) return 0;
+            if (uns) v = (int32_t)(ua % ub);
+            else if (vb == -1) v = 0;
+            else v = va % vb;
             break;
-        case TOK_AMP:    r32 = a32 & b32; break;
-        case TOK_PIPE:   r32 = a32 | b32; break;
-        case TOK_CARET:  r32 = a32 ^ b32; break;
-        case TOK_LSHIFT: r32 = (int32_t)((uint32_t)a32 << (b32 & 31)); break;
+        case TOK_AMP:    v = va & vb; break;
+        case TOK_PIPE:   v = va | vb; break;
+        case TOK_CARET:  v = va ^ vb; break;
+        case TOK_LSHIFT: v = (int32_t)(ua << (ub & 31)); break;
         case TOK_RSHIFT:
-            r32 = is_unsigned ? (int32_t)((uint32_t)a32 >> (b32 & 31)) : (a32 >> (b32 & 31));
+            if (uns) v = (int32_t)(ua >> (ub & 31));
+            else v = (va < 0) ? ~((~va) >> (ub & 31)) : (va >> (ub & 31));
             break;
-        case TOK_EQ: r32 = (a32 == b32); break;
-        case TOK_NE: r32 = (a32 != b32); break;
-        case TOK_LT: r32 = is_unsigned ? ((uint32_t)a32 <  (uint32_t)b32) : (a32 <  b32); break;
-        case TOK_GT: r32 = is_unsigned ? ((uint32_t)a32 >  (uint32_t)b32) : (a32 >  b32); break;
-        case TOK_LE: r32 = is_unsigned ? ((uint32_t)a32 <= (uint32_t)b32) : (a32 <= b32); break;
-        case TOK_GE: r32 = is_unsigned ? ((uint32_t)a32 >= (uint32_t)b32) : (a32 >= b32); break;
+        case TOK_EQ: v = (va == vb); break;
+        case TOK_NE: v = (va != vb); break;
+        case TOK_LT: v = uns ? (ua <  ub) : (va <  vb); break;
+        case TOK_GT: v = uns ? (ua >  ub) : (va >  vb); break;
+        case TOK_LE: v = uns ? (ua <= ub) : (va <= vb); break;
+        case TOK_GE: v = uns ? (ua >= ub) : (va >= vb); break;
         default: return 0;
         }
-        out_kind = OUT_I32;
+        r.i = uns && !is_cmp ? (int64_t)(uint32_t)v : (int64_t)v;
     }
 
     /* Commit: rewind, emit folded const, slide fold_p down into fold_a. */
     FoldSlot saved_p = fold_p;
     CODE->len = fold_a.buf_start;
-    fold_p.valid = fold_a.valid = fold_b.valid = 0;
-    switch (out_kind) {
-    case OUT_I32: emit_i32_const(r32); break;
-    case OUT_I64: emit_i64_const(r64); break;
-    case OUT_F32: emit_f32_const(rf32); break;
-    case OUT_F64: emit_f64_const(rf64); break;
-    }
+    fold_reset();
+    emit_const_val(&r);
     fold_a = saved_p;
-    fold_p.valid = 0;
-    if (is_cmp) *out_result = CT_INT;
+    *out = r.ct;
     return 1;
 }
 
+int cw_last_expr_is_const_zero(void) {
+    return tail_is_const() && (fold_b.valid == 1 || fold_b.valid == 2) &&
+           slot_value(&fold_b, CT_LONG_LONG).i == 0;
+}
+
+/* Emit the instruction for `a op b` on operands of type ty. Returns the
+ * result type. */
+static CType emit_arith(int op, CType ty) {
+    int f64 = (ty == CT_DOUBLE), f32 = (ty == CT_FLOAT), i64 = ctype_is_i64(ty);
+    int uns = ctype_is_unsigned(ty);
+    switch (op) {
+    case TOK_PLUS:
+        emit_op(f64 ? OP_F64_ADD : f32 ? OP_F32_ADD : i64 ? OP_I64_ADD : OP_I32_ADD);
+        return ty;
+    case TOK_MINUS:
+        emit_op(f64 ? OP_F64_SUB : f32 ? OP_F32_SUB : i64 ? OP_I64_SUB : OP_I32_SUB);
+        return ty;
+    case TOK_STAR:
+        emit_op(f64 ? OP_F64_MUL : f32 ? OP_F32_MUL : i64 ? OP_I64_MUL : OP_I32_MUL);
+        return ty;
+    case TOK_SLASH:
+        emit_op(f64 ? OP_F64_DIV : f32 ? OP_F32_DIV :
+                i64 ? (uns ? OP_I64_DIV_U : OP_I64_DIV_S) : (uns ? OP_I32_DIV_U : OP_I32_DIV_S));
+        return ty;
+    case TOK_PERCENT:
+        if (f64 || f32) {
+            /* C11 6.5.5: the operands of '%' shall have integer type. */
+            error_at("invalid operands to binary '%' (floating-point; '%' requires integer operands)");
+            emit_call(f64 ? IMP_FMOD : IMP_FMODF);
+        } else {
+            emit_op(i64 ? (uns ? OP_I64_REM_U : OP_I64_REM_S) : (uns ? OP_I32_REM_U : OP_I32_REM_S));
+        }
+        return ty;
+    case TOK_EQ:
+        emit_op(f64 ? OP_F64_EQ : f32 ? OP_F32_EQ : i64 ? OP_I64_EQ : OP_I32_EQ);
+        return CT_INT;
+    case TOK_NE:
+        emit_op(f64 ? OP_F64_NE : f32 ? OP_F32_NE : i64 ? OP_I64_NE : OP_I32_NE);
+        return CT_INT;
+    case TOK_LT:
+        emit_op(f64 ? OP_F64_LT : f32 ? OP_F32_LT :
+                i64 ? (uns ? OP_I64_LT_U : OP_I64_LT_S) : (uns ? OP_I32_LT_U : OP_I32_LT_S));
+        return CT_INT;
+    case TOK_GT:
+        emit_op(f64 ? OP_F64_GT : f32 ? OP_F32_GT :
+                i64 ? (uns ? OP_I64_GT_U : OP_I64_GT_S) : (uns ? OP_I32_GT_U : OP_I32_GT_S));
+        return CT_INT;
+    case TOK_LE:
+        emit_op(f64 ? OP_F64_LE : f32 ? OP_F32_LE :
+                i64 ? (uns ? OP_I64_LE_U : OP_I64_LE_S) : (uns ? OP_I32_LE_U : OP_I32_LE_S));
+        return CT_INT;
+    case TOK_GE:
+        emit_op(f64 ? OP_F64_GE : f32 ? OP_F32_GE :
+                i64 ? (uns ? OP_I64_GE_U : OP_I64_GE_S) : (uns ? OP_I32_GE_U : OP_I32_GE_S));
+        return CT_INT;
+    case TOK_AMP:    emit_op(i64 ? OP_I64_AND : OP_I32_AND); return ty;
+    case TOK_PIPE:   emit_op(i64 ? OP_I64_OR  : OP_I32_OR);  return ty;
+    case TOK_CARET:  emit_op(i64 ? OP_I64_XOR : OP_I32_XOR); return ty;
+    case TOK_LSHIFT: emit_op(i64 ? OP_I64_SHL : OP_I32_SHL); return ty;
+    case TOK_RSHIFT:
+        emit_op(i64 ? (uns ? OP_I64_SHR_U : OP_I64_SHR_S) : (uns ? OP_I32_SHR_U : OP_I32_SHR_S));
+        return ty;
+    }
+    return ty;
+}
+
+/* `a op b` on two operands of type ty that are on the stack. */
+static CType fold_or_emit(int op, CType ty) {
+    CType res = ty;
+    if (try_fold_binop(op, ty, &res)) return res;
+    return emit_arith(op, ty);
+}
+
+/* Multiply the i32 on top of the stack by a constant (pointer scaling). */
+static void emit_scale(int n) {
+    if (n == 1) return;
+    emit_i32_const(n);
+    (void)fold_or_emit(TOK_STAR, CT_INT);
+}
+
+/* Add a constant to the i32 on top of the stack (field offsets). */
+static void emit_add_const(int n) {
+    if (n == 0) return;
+    emit_i32_const(n);
+    (void)fold_or_emit(TOK_PLUS, CT_INT);
+}
+
+/* Turn the value on the stack into an i32 that is non-zero exactly when
+ * the value is: what `if`, loops, ?: and br_if test. Comparing with zero
+ * (not converting to int) keeps 0.5 and 0x100000000 true. */
+void cw_emit_truthy(CType t) {
+    if (t == CT_VOID || t == CT_STRUCT) {
+        cw_coerce(t, CT_INT);       /* reports the error */
+        return;
+    }
+    if (ctype_to_wasm(t) == WASM_I32) return;
+    cw_emit_zero(t);
+    (void)fold_or_emit(TOK_NE, t);
+}
+
+/* Same, but exactly 0 or 1: the value of && and ||. */
+static void emit_bool(CType t) {
+    if (t == CT_VOID || t == CT_STRUCT) {
+        cw_coerce(t, CT_INT);
+        return;
+    }
+    if (ctype_to_wasm(t) == WASM_I32) t = CT_INT;
+    cw_emit_zero(t);
+    (void)fold_or_emit(TOK_NE, t);
+}
+
+/* Throw away the value of an expression. */
+void cw_discard(CType t) {
+    if (t != CT_VOID) {
+        if (hint.buf == CODE && hint.end == CODE->len) {
+            Buf *b = CODE;
+            b->len -= hint.tail;
+            if (hint.patch_pos >= 0) b->data[hint.patch_pos] = OP_LOCAL_SET;
+            if (hint.cut_len > 0) {
+                memmove(b->data + hint.cut_pos, b->data + hint.cut_pos + hint.cut_len,
+                        (size_t)(b->len - hint.cut_pos - hint.cut_len));
+                b->len -= hint.cut_len;
+            }
+        } else if (tail_is_const()) {
+            CODE->len = fold_b.buf_start;
+        } else {
+            emit_drop();
+        }
+    }
+    cw_code_swapped();
+}
+
+static void hint_set(int cut_pos, int cut_len, int tail, int patch_pos) {
+    hint.buf = CODE;
+    hint.end = CODE->len;
+    hint.cut_pos = cut_pos;
+    hint.cut_len = cut_len;
+    hint.tail = tail;
+    hint.patch_pos = patch_pos;
+}
+
+/* ================================================================
+ *  Scratch compilation
+ *
+ *  A sizeof operand, the dead side of a constant && / || / ?:, and a
+ *  constant expression are compiled into a spare function context and the
+ *  code is thrown away. In discard mode nothing else may change either.
+ * ================================================================ */
+
+typedef struct {
+    int cur_func, data_len;
+    Buf code;
+    int nlocals, ncall_fixups, nret_sites, fp_local, frame_size;
+    FoldSlot p, a, b;
+} ScratchSave;
+
+static void scratch_enter(ScratchSave *s, int discard) {
+    FuncCtx *f = &func_bufs[CW_SCRATCH_FUNC];
+    s->cur_func = cur_func;
+    s->data_len = data_len;
+    s->code = f->code;
+    cw_hold(s->code.data);      /* an enclosing scratch compile's code */
+    s->nlocals = f->nlocals;
+    s->ncall_fixups = f->ncall_fixups;
+    s->nret_sites = f->nret_sites;
+    s->fp_local = f->fp_local;
+    s->frame_size = f->frame_size;
+    s->p = fold_p; s->a = fold_a; s->b = fold_b;
+    buf_init(&f->code);
+    cur_func = CW_SCRATCH_FUNC;
+    cw_code_swapped();
+    if (discard) cw_no_side_effects++;
+    expr_depth += 2;
+    if (expr_depth > CW_MAX_EXPR_DEPTH) depth_fatal();
+}
+
+static void scratch_leave(ScratchSave *s, int discard) {
+    FuncCtx *f = &func_bufs[CW_SCRATCH_FUNC];
+    buf_free(&f->code);
+    f->code = s->code;
+    cw_unhold(s->code.data);
+    f->nlocals = s->nlocals;
+    f->ncall_fixups = s->ncall_fixups;
+    f->nret_sites = s->nret_sites;
+    f->fp_local = s->fp_local;
+    f->frame_size = s->frame_size;
+    cur_func = s->cur_func;
+    if (discard) {
+        cw_no_side_effects--;
+        data_len = s->data_len;
+    }
+    expr_depth -= 2;
+    cw_code_swapped();
+    fold_p = s->p; fold_a = s->a; fold_b = s->b;
+}
+
+/* Parse an operand of the given precedence without generating code.
+ * prec 0: a full expression; -1: an assignment-expression; -2: a unary
+ * expression. */
+static CW_NOINLINE CType parse_discarded(int prec) {
+    ScratchSave s;
+    scratch_enter(&s, 1);
+    CType t;
+    if (prec == 0) t = expr();
+    else if (prec == -1) t = assignment_expr();
+    else if (prec == -2) t = unary_expr();
+    else t = prec_expr(prec);
+    scratch_leave(&s, 1);
+    return t;
+}
+
+CW_NOINLINE int cw_parse_const(ConstVal *out, CType want) {
+    ScratchSave s;
+    scratch_enter(&s, 0);
+    CType t = assignment_expr();
+    int ok = 0;
+    if (t != CT_VOID && t != CT_STRUCT && tail_is_const() && fold_b.buf_start == 0) {
+        ConstVal v = slot_value(&fold_b, t);
+        if (ex_type.depth > 0) v.ct = CT_UINT;          /* an address */
+        else if (t == CT_CHAR || t == CT_UCHAR || t == CT_CONST_STR) v.ct = CT_INT;
+        ok = (want == CT_VOID) ? 1 : const_convert(&v, want);
+        *out = v;
+    }
+    scratch_leave(&s, 0);
+    return ok;
+}
+
+/* An integer constant expression: array sizes, case labels, designators. */
+int cw_parse_const_int(const char *what, int64_t *out) {
+    ConstVal v;
+    *out = 0;
+    if (!cw_parse_const(&v, CT_VOID)) {
+        error_fmt("%s must be a constant expression", what);
+        return 0;
+    }
+    if (ctype_is_float(v.ct)) {
+        error_fmt("%s must be an integer constant", what);
+        return 0;
+    }
+    *out = v.i;
+    return 1;
+}
+
+/* ================================================================
+ *  Lvalues
+ * ================================================================ */
+
+void cw_emit_sym_addr(Symbol *s) {
+    if (s->storage == ST_ABS) {
+        emit_i32_const(s->mem_off);
+    } else {
+        emit_local_get(cw_fp_local());
+        emit_add_const(s->mem_off);
+    }
+}
+
+static void lv_from_sym(Symbol *s) {
+    lv.kind = (s->storage == ST_LOCAL) ? LV_LOCAL : (s->storage == ST_GLOBAL) ? LV_GLOBAL :
+              (s->storage == ST_ABS) ? LV_ABS : LV_FRAME;
+    lv.sym = s;
+    lv.type = s->type_info;
+    lv.is_const = s->is_const;
+    ex_type = s->type_info;
+}
+
+/* The object at the address on top of the stack becomes the pending lvalue. */
+static CType lv_from_addr(TypeInfo t, int is_const) {
+    lv.kind = LV_ADDR;
+    lv.sym = NULL;
+    lv.type = t;
+    lv.is_const = is_const;
+    ex_type = t;
+    return type_value_ctype(t);
+}
+
+/* Turn the pending lvalue into its value. An array's value is its address
+ * (it decays), and so is a struct's: no load. */
+static CType rvalue(CType t) {
+    if (lv.kind == LV_NONE) return t;
+    TypeInfo ty = lv.type;
+    CType vt = type_value_ctype(ty);
+    if (type_is_array(ty) || (ty.depth == 0 && ty.base == CT_STRUCT)) {
+        if (lv.kind == LV_LOCAL || lv.kind == LV_GLOBAL) emit_i32_const(0);  /* not reachable: aggregates are in memory */
+        else if (lv.kind != LV_ADDR) cw_emit_sym_addr(lv.sym);
+    } else if (lv.sym && lv.sym->has_cval) {
+        /* a const whose value is known: use the value */
+        ConstVal v;
+        v.ct = vt; v.i = lv.sym->cval_i; v.f = lv.sym->cval_f;
+        emit_const_val(&v);
+    } else {
+        switch (lv.kind) {
+        case LV_LOCAL:
+            emit_local_get(lv.sym->idx);
+            break;
+        case LV_GLOBAL:
+            emit_global_get(lv.sym->idx);
+            break;
+        case LV_ABS:
+            emit_i32_raw(lv.sym->mem_off);
+            emit_load(vt, 0);
+            break;
+        case LV_FRAME:
+            emit_local_get(cw_fp_local());
+            emit_load(vt, lv.sym->mem_off);
+            break;
+        default:
+            emit_load(vt, 0);
+            break;
+        }
+    }
+    lv_clear();
+    ex_type = ty;
+    return vt;
+}
+
+static const char *lv_name(const LValue *l) {
+    return l->sym ? l->sym->name : "expression";
+}
+
+/* Common checks before writing to an lvalue. Returns 0 if it cannot be
+ * written at all. */
+static int lv_writable(const LValue *l, const char *what) {
+    if (l->kind == LV_NONE) {
+        error_fmt("%s needs a variable, array element, field or *pointer", what);
+        return 0;
+    }
+    if (type_is_array(l->type)) {
+        error_fmt("%s: '%s' is an array", what, lv_name(l));
+        return 0;
+    }
+    if (l->type.depth == 0 && l->type.base == CT_STRUCT) {
+        error_at("struct assignment not supported (use field-by-field copy)");
+        return 0;
+    }
+    if (l->type.depth == 0 && l->type.base == CT_VOID) {
+        error_fmt("%s: the object has type void", what);
+        return 0;
+    }
+    if (l->is_const)
+        error_fmt("assignment to const variable '%s'", lv_name(l));
+    return 1;
+}
+
+/* Store the value on top of the stack (already of the lvalue's type) to L
+ * and leave it as the expression's value. For memory lvalues the address
+ * is already under the value (lv_store_prepare / LV_ADDR). */
+static void lv_store(const LValue *L, CType vt) {
+    if (L->kind == LV_LOCAL) {
+        int pos = CODE->len;
+        emit_local_tee(L->sym->idx);
+        hint_set(0, 0, 0, pos);
+        return;
+    }
+    if (L->kind == LV_GLOBAL) {
+        /* there is no global.tee: set, then read back (dropped again by
+         * cw_discard when the value is not used) */
+        emit_global_set(L->sym->idx);
+        int pos = CODE->len;
+        emit_global_get(L->sym->idx);
+        hint_set(0, 0, CODE->len - pos, -1);
+        return;
+    }
+    int tmp = cw_tmp_get(ctype_to_wasm(vt));
+    int tee_pos = CODE->len;
+    emit_local_tee(tmp);
+    int tee_len = CODE->len - tee_pos;
+    emit_store(vt, L->kind == LV_FRAME ? L->sym->mem_off : 0);
+    int get_pos = CODE->len;
+    emit_local_get(tmp);
+    cw_tmp_put(tmp);
+    hint_set(tee_pos, tee_len, CODE->len - get_pos, -1);
+}
+
+/* Push what a later lv_store needs below the value. */
+static void lv_store_prepare(const LValue *L) {
+    if (L->kind == LV_ABS) emit_i32_raw(L->sym->mem_off);
+    else if (L->kind == LV_FRAME) emit_local_get(cw_fp_local());
+}
+
+/* Push [store address part] [current value] for a read-modify-write. */
+static void lv_load_for_update(const LValue *L, CType vt) {
+    switch (L->kind) {
+    case LV_LOCAL:
+        emit_local_get(L->sym->idx);
+        break;
+    case LV_GLOBAL:
+        emit_global_get(L->sym->idx);
+        break;
+    case LV_ABS:
+        emit_i32_raw(L->sym->mem_off);
+        emit_i32_raw(L->sym->mem_off);
+        emit_load(vt, 0);
+        break;
+    case LV_FRAME:
+        emit_local_get(cw_fp_local());
+        emit_local_get(cw_fp_local());
+        emit_load(vt, L->sym->mem_off);
+        break;
+    default: {
+        int tmp = cw_tmp_get(WASM_I32);
+        emit_local_tee(tmp);
+        emit_local_get(tmp);
+        cw_tmp_put(tmp);
+        emit_load(vt, 0);
+        break;
+    }
+    }
+}
+
+/* ++ / -- on the pending lvalue. */
+static CType incdec(int is_inc, int is_post) {
+    LValue L = lv;
+    lv_clear();
+    if (!lv_writable(&L, is_inc ? "'++'" : "'--'")) {
+        if (L.kind == LV_NONE) return type_value_ctype(ex_type);
+        /* leave something of the right shape on the stack */
+        lv = L;
+        return rvalue(type_value_ctype(L.type));
+    }
+    CType vt = type_value_ctype(L.type);
+    int step = type_is_pointer(L.type) ? type_element_size(L.type) : 1;
+    int start = CODE->len;
+    int cut_pos = -1, cut_len = 0, tmp = -1;
+
+    int in_reg = (L.kind == LV_LOCAL || L.kind == LV_GLOBAL);    /* not in memory */
+    if (in_reg && is_post) {
+        /* the result: the old value */
+        if (L.kind == LV_LOCAL) emit_local_get(L.sym->idx);
+        else emit_global_get(L.sym->idx);
+        cut_pos = start;
+        cut_len = CODE->len - start;
+    }
+    lv_load_for_update(&L, vt);
+    if (!in_reg && is_post) {
+        tmp = cw_tmp_get(ctype_to_wasm(vt));    /* keep the old value */
+        cut_pos = CODE->len;
+        emit_local_tee(tmp);
+        cut_len = CODE->len - cut_pos;
+    }
+    if (vt == CT_DOUBLE) {
+        emit_f64_const(1.0);
+        emit_op(is_inc ? OP_F64_ADD : OP_F64_SUB);
+    } else if (vt == CT_FLOAT) {
+        emit_f32_const(1.0f);
+        emit_op(is_inc ? OP_F32_ADD : OP_F32_SUB);
+    } else if (ctype_is_i64(vt)) {
+        emit_i64_const(1);
+        emit_op(is_inc ? OP_I64_ADD : OP_I64_SUB);
+    } else {
+        emit_i32_raw(step);
+        emit_op(is_inc ? OP_I32_ADD : OP_I32_SUB);
+        /* a char wraps at 8 bits */
+        if (vt == CT_UCHAR) emit_narrow_u8();
+        else if (vt == CT_CHAR) emit_narrow_s8();
+    }
+    fold_reset();
+
+    if (in_reg) {
+        if (is_post) {
+            if (L.kind == LV_LOCAL) emit_local_set(L.sym->idx);
+            else emit_global_set(L.sym->idx);
+            hint_set(cut_pos, cut_len, 0, -1);
+        } else {
+            lv_store(&L, vt);
+        }
+    } else if (is_post) {
+        emit_store(vt, L.kind == LV_FRAME ? L.sym->mem_off : 0);
+        int get_pos = CODE->len;
+        emit_local_get(tmp);
+        cw_tmp_put(tmp);
+        hint_set(cut_pos, cut_len, CODE->len - get_pos, -1);
+    } else {
+        lv_store(&L, vt);
+    }
+    ex_type = L.type;
+    return vt;
+}
+
+/* ================================================================
+ *  Calls
+ * ================================================================ */
+
+/* Skip a call's argument list after an error. tok is '('. */
+static void skip_call_args(void) {
+    int depth = 0;
+    while (tok != TOK_EOF) {
+        if (tok == TOK_LPAREN) depth++;
+        else if (tok == TOK_RPAREN && --depth == 0) { next_token(); return; }
+        else if (tok == TOK_SEMI || tok == TOK_LBRACE || tok == TOK_RBRACE) return;
+        next_token();
+    }
+}
+
 /* ---- printf builtin ---- */
-static CType compile_printf_call(void) {
+static CW_NOINLINE CType compile_printf_call(void) {
     expect(TOK_LPAREN);
 
     if (tok != TOK_STR_LIT) {
@@ -332,15 +898,16 @@ static CType compile_printf_call(void) {
             if (tok == TOK_RPAREN) depth--;
             next_token();
         }
-        return CT_INT;
+        return set_scalar(CT_INT);
     }
 
     int fmt_off = add_string(tok_sval, tok_slen);
     next_token();
 
-    /* Collect args into temp locals, then store all at once */
+    /* Evaluate every argument into a temporary first, then store them all:
+     * an argument that itself prints must not clobber the ones before it. */
     int arg_locals[16];
-    CType arg_types[16];
+    uint8_t arg_types[16];
     int nargs = 0;
 
     while (accept(TOK_COMMA)) {
@@ -349,59 +916,52 @@ static CType compile_printf_call(void) {
 
         /* Promote float to double per C rules */
         if (at == CT_FLOAT) {
-            emit_op(OP_F64_PROMOTE_F32);
+            cw_coerce(CT_FLOAT, CT_DOUBLE);
             at = CT_DOUBLE;
+        } else if (at == CT_VOID || at == CT_STRUCT) {
+            cw_coerce(at, CT_INT);
+            at = CT_INT;
         }
 
-        /* Save to temp local */
-        uint8_t wt = (at == CT_DOUBLE) ? WASM_F64 :
-                     (at == CT_LONG_LONG || at == CT_ULONG_LONG) ? WASM_I64 : WASM_I32;
-        int loc = alloc_local(wt);
+        uint8_t wt = ctype_to_wasm(at);
+        int loc = cw_tmp_get(wt);
         emit_local_set(loc);
         arg_locals[nargs] = loc;
-        arg_types[nargs] = at;
+        arg_types[nargs] = wt;
         nargs++;
     }
     expect(TOK_RPAREN);
+    fold_reset();
 
     /* Now store args sequentially at FMT_BUF_ADDR */
     int arg_offset = 0;
     for (int i = 0; i < nargs; i++) {
         arg_offset = (arg_offset + 3) & ~3;
-        if (arg_types[i] == CT_DOUBLE) {
+        if (arg_types[i] == WASM_F64 || arg_types[i] == WASM_I64) {
             arg_offset = (arg_offset + 7) & ~7;
-            emit_i32_const(FMT_BUF_ADDR + arg_offset);
+            emit_i32_raw(FMT_BUF_ADDR + arg_offset);
             emit_local_get(arg_locals[i]);
-            buf_byte(CODE, OP_F64_STORE);
-            buf_uleb(CODE, 3);
-            buf_uleb(CODE, 0);
-            arg_offset += 8;
-        } else if (arg_types[i] == CT_LONG_LONG || arg_types[i] == CT_ULONG_LONG) {
-            arg_offset = (arg_offset + 7) & ~7;
-            emit_i32_const(FMT_BUF_ADDR + arg_offset);
-            emit_local_get(arg_locals[i]);
-            buf_byte(CODE, OP_I64_STORE);
-            buf_uleb(CODE, 3);
-            buf_uleb(CODE, 0);
+            emit_store(arg_types[i] == WASM_F64 ? CT_DOUBLE : CT_LONG_LONG, 0);
             arg_offset += 8;
         } else {
-            emit_i32_const(FMT_BUF_ADDR + arg_offset);
+            emit_i32_raw(FMT_BUF_ADDR + arg_offset);
             emit_local_get(arg_locals[i]);
             emit_i32_store(0);
             arg_offset += 4;
         }
+        cw_tmp_put(arg_locals[i]);
     }
 
     /* Call host_printf(fmt_ptr, args_ptr) */
-    emit_i32_const(fmt_off);
-    emit_i32_const(FMT_BUF_ADDR);
+    emit_i32_raw(fmt_off);
+    emit_i32_raw(FMT_BUF_ADDR);
     emit_call(IMP_HOST_PRINTF);
 
-    return CT_INT;
+    return set_scalar(CT_INT);
 }
 
 /* print("string") builtin — calls print_str(ptr, len) */
-static CType compile_print_call(void) {
+static CW_NOINLINE CType compile_print_call(void) {
     expect(TOK_LPAREN);
 
     if (tok == TOK_STR_LIT) {
@@ -409,881 +969,475 @@ static CType compile_print_call(void) {
         int len = tok_slen;
         next_token();
         expect(TOK_RPAREN);
-        emit_i32_const(off);
-        emit_i32_const(len);
+        emit_i32_raw(off);
+        emit_i32_raw(len);
         emit_call(IMP_PRINT_STR);
-        return CT_VOID;
+        return set_scalar(CT_VOID);
     }
 
-    /* Expression argument — evaluate as string pointer + length */
-    CType at = assignment_expr();
-    (void)at;
-    expect(TOK_RPAREN);
-    /* Assume it's a pointer, use strlen at runtime... */
     /* For now, only support string literals in print() */
+    cw_discard(assignment_expr());
+    expect(TOK_RPAREN);
     error_at("print() only supports string literal arguments in c2wasm");
-    return CT_VOID;
+    return set_scalar(CT_VOID);
 }
 
-/* ---- Primary expression ---- */
-static CType primary_expr(void) {
-    if (tok == TOK_INT_LIT) {
-        int is_64 = tok_int_is_64;
-        int is_unsigned = tok_int_unsigned;
-        int64_t lit_i64 = tok_i64;
-        int32_t lit_i32 = (int32_t)tok_ival;
-        if (is_64) {
-            emit_i64_const(lit_i64);
-            next_token();
-            expr_set_scalar_type(is_unsigned ? CT_ULONG_LONG : CT_LONG_LONG);
-            return is_unsigned ? CT_ULONG_LONG : CT_LONG_LONG;
+/* Builtins: printf, print, and the math functions that are one wasm
+ * instruction. Returns 0 if the name is not one. */
+enum { BI_PRINTF = 1, BI_PRINT, BI_MATH };
+
+static const struct { const char *name; uint8_t opcode; uint8_t is_f64; uint8_t nargs; } math_builtins[] = {
+    {"sqrtf",  OP_F32_SQRT,  0, 1}, {"fabsf",  OP_F32_ABS,   0, 1},
+    {"floorf", OP_F32_FLOOR, 0, 1}, {"ceilf",  OP_F32_CEIL,  0, 1},
+    {"truncf", OP_F32_TRUNC, 0, 1}, {"fminf",  OP_F32_MIN,   0, 2},
+    {"fmaxf",  OP_F32_MAX,   0, 2}, {"sqrt",   OP_F64_SQRT,  1, 1},
+    {"fabs",   OP_F64_ABS,   1, 1}, {"floor",  OP_F64_FLOOR, 1, 1},
+    {"ceil",   OP_F64_CEIL,  1, 1}, {"trunc",  OP_F64_TRUNC, 1, 1},
+    {"fmin",   OP_F64_MIN,   1, 2}, {"fmax",   OP_F64_MAX,   1, 2},
+};
+#define N_MATH_BUILTINS ((int)(sizeof(math_builtins) / sizeof(math_builtins[0])))
+
+static int builtin_id(const char *name) {
+    if (strcmp(name, "printf") == 0) return BI_PRINTF;
+    if (strcmp(name, "print") == 0) return BI_PRINT;
+    for (int i = 0; i < N_MATH_BUILTINS; i++)
+        if (strcmp(name, math_builtins[i].name) == 0) return BI_MATH + i;
+    return 0;
+}
+
+/* A call: tok is '(' and the name before it resolved to fn / builtin bi. */
+static CW_NOINLINE CType call_expr(Symbol *fn, int bi) {
+    lv_clear();
+    if (fn && fn->kind == SYM_FUNC) bi = 0;     /* the program's own function wins */
+    if (bi == BI_PRINTF) return compile_printf_call();
+    if (bi == BI_PRINT) return compile_print_call();
+    if (bi >= BI_MATH) {
+        /* WASM-native math builtins (single opcode, no import needed) */
+        int opcode = math_builtins[bi - BI_MATH].opcode;
+        CType btype = math_builtins[bi - BI_MATH].is_f64 ? CT_DOUBLE : CT_FLOAT;
+        int nargs = math_builtins[bi - BI_MATH].nargs;
+        next_token(); /* skip '(' */
+        cw_coerce(assignment_expr(), btype);
+        if (nargs == 2) {
+            expect(TOK_COMMA);
+            cw_coerce(assignment_expr(), btype);
         }
-        emit_i32_const(lit_i32);
-        next_token();
-        expr_set_scalar_type(is_unsigned ? CT_UINT : CT_INT);
-        return is_unsigned ? CT_UINT : CT_INT;
+        expect(TOK_RPAREN);
+        emit_op(opcode);
+        fold_reset();
+        return set_scalar(btype);
     }
-    if (tok == TOK_FLOAT_LIT) {
-        emit_f32_const(tok_fval);
-        next_token();
-        expr_last_is_ptr = 0;
-        return CT_FLOAT;
+
+    if (!fn) {
+        error_fmt("undefined function '%s'", cw_prev_sval());
+        skip_call_args();
+        emit_i32_const(0);
+        return set_scalar(CT_INT);
     }
-    if (tok == TOK_DOUBLE_LIT) {
-        emit_f64_const(tok_dval);
-        next_token();
-        expr_last_is_ptr = 0;
-        return CT_DOUBLE;
+    if (fn->kind != SYM_IMPORT && fn->kind != SYM_FUNC) {
+        error_fmt("'%s' is not a function", fn->name);
+        skip_call_args();
+        emit_i32_const(0);
+        return set_scalar(CT_INT);
     }
-    if (tok == TOK_CHAR_LIT) {
-        emit_i32_const(tok_ival);
-        next_token();
-        expr_last_is_ptr = 0;
-        return CT_INT;
+
+    next_token(); /* skip '(' */
+    int nargs = 0;
+    while (tok != TOK_RPAREN && tok != TOK_EOF) {
+        if (nargs > 0) expect(TOK_COMMA);
+        CType at = assignment_expr();
+        if (nargs < fn->param_count)
+            cw_coerce(at, fn->param_types[nargs]);
+        nargs++;
+        if (tok != TOK_COMMA && tok != TOK_RPAREN) break;
     }
-    if (tok == TOK_STR_LIT) {
-        int off = add_string(tok_sval, tok_slen);
-        emit_i32_const(off);
-        next_token();
-        expr_last_is_ptr = 1;
-        expr_last_elem_size = 1;
-        return CT_CONST_STR;
-    }
+    expect(TOK_RPAREN);
+
+    if (nargs != fn->param_count)
+        error_fmt("function '%s' expects %d args, got %d", fn->name, fn->param_count, nargs);
+
+    emit_call(fn->kind == SYM_IMPORT ? fn->imp_id : fn->idx);
+    fold_reset();
+
+    ex_type = fn->type_info;        /* the return type, pointers included */
+    return fn->ctype;
+}
+
+/* ================================================================
+ *  Primary and postfix expressions
+ * ================================================================ */
+
+/* sizeof(type) or sizeof expression. tok is after 'sizeof'. */
+static CW_NOINLINE CType sizeof_expr(void) {
+    int size;
     if (tok == TOK_LPAREN) {
         next_token();
-        /* Check for cast: (type)expr */
-        if (is_type_keyword(tok)) {
-            CType cast_to = parse_type_spec();
-            int cast_was_ptr = type_had_pointer;
-            expect(TOK_RPAREN);
-            CType from = unary_expr();
-            if (cast_to == CT_VOID && !cast_was_ptr) {
-                /* (void)expr — drop the value */
-                if (from != CT_VOID) emit_drop();
-            } else if (cast_was_ptr || cast_to == CT_STRUCT) {
-                /* Pointer cast or struct-type cast: i32 reinterpret, no-op
-                 * unless we need to coerce from non-i32 (float/long long). */
-                if (from == CT_FLOAT || from == CT_DOUBLE ||
-                    from == CT_LONG_LONG || from == CT_ULONG_LONG)
-                    emit_coerce_i32(from);
-                /* CT_INT/CT_UINT/CT_CHAR/CT_UCHAR/CT_CONST_STR stay as-is */
-            } else {
-                emit_coerce(from, cast_to);
-            }
-            expr_last_is_ptr = cast_was_ptr;
-            return cast_was_ptr ? CT_INT : cast_to;
-        }
-        /* Save last_var_sym across parenthesized expression for postfix ++/-- */
-        Symbol *saved_last_var = last_var_sym;
-        int saved_lvalue_local = lvalue_addr_local;
-        CType t = expr();
-        expect(TOK_RPAREN);
-        /* If inner expression was a simple variable, preserve it for postfix ops */
-        if (saved_last_var && last_var_sym == NULL && saved_lvalue_local < 0) {
-            last_var_sym = saved_last_var;
-        }
-        /* Preserve pointer metadata from inner expression. */
-        return t;
-    }
-    if (tok == TOK_SIZEOF) {
-        next_token();
-        expect(TOK_LPAREN);
         if (is_type_keyword(tok)) {
             int size_tok = tok;  /* remember original token for stdint sizes */
-            CType ct = parse_type_spec();
-            int size = 4;  /* default for int, float, and pointers */
-            if (type_had_pointer) size = 4;
-            else if (ct == CT_VOID) size = 1;
-            else if (ct == CT_CHAR || ct == CT_UCHAR) size = 1;
-            else if (ct == CT_DOUBLE || ct == CT_LONG_LONG || ct == CT_ULONG_LONG) size = 8;
-            else if (ct == CT_STRUCT) {
-                if (type_last_struct_id >= 0 && type_last_struct_id < n_struct_types)
-                    size = struct_types[type_last_struct_id].size;
+            TypeInfo ty = parse_type_name();
+            if (ty.depth > 0) size = type_sizeof(ty);
+            else if (ty.base == CT_STRUCT) {
+                if (ty.struct_id >= 0 && struct_types[ty.struct_id].complete)
+                    size = struct_types[ty.struct_id].size;
                 else { error_at("sizeof incomplete struct"); size = 0; }
             }
             else if (size_tok == TOK_INT8 || size_tok == TOK_UINT8) size = 1;
             else if (size_tok == TOK_INT16 || size_tok == TOK_UINT16) size = 2;
+            else size = ctype_sizeof(ty.base);
+            expect(TOK_RPAREN);
             emit_i32_const(size);
-            expr_last_is_ptr = 0;
-        } else {
-            /* sizeof(expr) — parse into temp buffer to get type, discard code */
-            FuncCtx *sf = &func_bufs[cur_func];
-            int save_fixups = sf->ncall_fixups;
-            int save_nlocals = sf->nlocals;
-            int save_data_len = data_len;
-            int save_nsym = nsym;
-            int save_struct_id = type_last_struct_id;
-            int save_n_structs = n_struct_types;
-            uint8_t save_imp_used[IMP_COUNT];
-            memcpy(save_imp_used, imp_used, sizeof(imp_used));
-            Buf save_code = sf->code;
-            Buf tmp_buf; buf_init(&tmp_buf);
-            sf->code = tmp_buf;
-            CType ct = expr();
-            /* Capture struct type info before restoring state */
-            int sizeof_has_type = expr_last_has_type;
-            TypeInfo sizeof_type = expr_last_type;
-            tmp_buf = sf->code;
-            sf->code = save_code;
-            sf->ncall_fixups = save_fixups; /* discard any fixups from expr */
-            sf->nlocals = save_nlocals;     /* discard any locals from expr */
-            data_len = save_data_len;       /* discard any string literals from expr */
-            nsym = save_nsym;               /* discard any symbols from expr */
-            type_last_struct_id = save_struct_id;
-            n_struct_types = save_n_structs;
-            memcpy(imp_used, save_imp_used, sizeof(imp_used));
-            buf_free(&tmp_buf);
-            int size = 4;
-            if (ct == CT_VOID) size = 1;
-            else if (ct == CT_CHAR || ct == CT_UCHAR) size = 1;
-            else if (ct == CT_DOUBLE || ct == CT_LONG_LONG || ct == CT_ULONG_LONG) size = 8;
-            else if (ct == CT_STRUCT && sizeof_has_type && sizeof_type.struct_id >= 0)
-                size = struct_types[sizeof_type.struct_id].size;
-            else if (sizeof_has_type && (type_is_array(sizeof_type) || type_is_pointer(sizeof_type)))
-                size = type_sizeof(sizeof_type);
-            emit_i32_const(size);
-            expr_last_is_ptr = 0;
+            return set_scalar(CT_UINT);
         }
+        /* sizeof(expr): the operand is not evaluated, only typed */
+        CType ct = parse_discarded(0);
         expect(TOK_RPAREN);
+        size = (ex_type.depth > 0 || ex_type.base == CT_STRUCT) ? type_sizeof(ex_type)
+                                                               : ctype_sizeof(ct);
+    } else {
+        CType ct = parse_discarded(-2);
+        size = (ex_type.depth > 0 || ex_type.base == CT_STRUCT) ? type_sizeof(ex_type)
+                                                               : ctype_sizeof(ct);
+    }
+    lv_clear();
+    emit_i32_const(size);
+    return set_scalar(CT_UINT);
+}
+
+/* (type)expr. tok is the first token of the type name. */
+static CW_NOINLINE CType cast_expr(void) {
+    TypeInfo to = parse_type_name();
+    expect(TOK_RPAREN);
+    CType from = unary_expr();
+    if (to.depth == 0 && to.base == CT_VOID) {
+        /* (void)expr — drop the value */
+        cw_discard(from);
+        return set_scalar(CT_VOID);
+    }
+    if (to.depth > 0) {
+        /* A pointer is an i32; what changes is the type it points to. */
+        cw_coerce(from, CT_INT);
+        ex_type = to;
         return CT_INT;
     }
-    if (tok == TOK_NAME) {
-        char name[64];
-        strncpy(name, tok_sval, sizeof(name) - 1); name[sizeof(name) - 1] = 0;
+    if (to.base == CT_STRUCT) {
+        error_at("cannot cast to a struct type (cast to a pointer to it instead)");
+        return set_scalar(CT_INT);
+    }
+    cw_coerce(from, to.base);
+    return set_scalar(to.base);
+}
+
+static CType primary_lv(void) {
+    lv_clear();
+    if (tok == TOK_INT_LIT) {
+        CType t;
+        if (tok_int_is_64) {
+            emit_i64_const(tok_i64);
+            t = tok_int_unsigned ? CT_ULONG_LONG : CT_LONG_LONG;
+        } else {
+            emit_i32_const((int32_t)tok_ival);
+            t = tok_int_unsigned ? CT_UINT : CT_INT;
+        }
         next_token();
+        return set_scalar(t);
+    }
+    if (tok == TOK_FLOAT_LIT) {
+        emit_f32_const(tok_fval);
+        next_token();
+        return set_scalar(CT_FLOAT);
+    }
+    if (tok == TOK_DOUBLE_LIT) {
+        emit_f64_const(tok_dval);
+        next_token();
+        return set_scalar(CT_DOUBLE);
+    }
+    if (tok == TOK_CHAR_LIT) {
+        emit_i32_const(tok_ival);
+        next_token();
+        return set_scalar(CT_INT);
+    }
+    if (tok == TOK_STR_LIT) {
+        int off = add_string(tok_sval, tok_slen);
+        emit_i32_const(off);
+        /* a char array: sizeof counts the terminator, and it decays to char * */
+        ex_type = type_array(type_base(CT_CHAR), tok_slen + 1);
+        next_token();
+        return CT_CONST_STR;
+    }
+    if (tok == TOK_LPAREN) {
+        next_token();
+        if (is_type_keyword(tok)) return cast_expr();
+        /* a parenthesized lvalue is still an lvalue: (x)++, (*p).f, &(x) */
+        CType t = expr_lv();
+        expect(TOK_RPAREN);
+        return t;
+    }
+    if (tok == TOK_SIZEOF) {
+        next_token();
+        return sizeof_expr();
+    }
+    if (tok == TOK_NAME) {
+        int bi = builtin_id(tok_sval);
+        Symbol *sym = find_sym(tok_sval);
+        next_token();
+        if (tok == TOK_LPAREN) return call_expr(sym, bi);
 
-        /* Function call? */
-        if (tok == TOK_LPAREN) {
-            /* Check for builtins */
-            if (strcmp(name, "printf") == 0) return compile_printf_call();
-            if (strcmp(name, "print") == 0) return compile_print_call();
-
-            /* WASM-native math builtins (single opcode, no import needed) */
-            {
-                int opcode = 0;
-                CType btype = CT_FLOAT;
-                int nargs = 1;
-                if      (strcmp(name, "sqrtf") == 0)  opcode = OP_F32_SQRT;
-                else if (strcmp(name, "fabsf") == 0)  opcode = OP_F32_ABS;
-                else if (strcmp(name, "floorf") == 0) opcode = OP_F32_FLOOR;
-                else if (strcmp(name, "ceilf") == 0)  opcode = OP_F32_CEIL;
-                else if (strcmp(name, "truncf") == 0) opcode = OP_F32_TRUNC;
-                else if (strcmp(name, "fminf") == 0)  { opcode = OP_F32_MIN; nargs = 2; }
-                else if (strcmp(name, "fmaxf") == 0)  { opcode = OP_F32_MAX; nargs = 2; }
-                else if (strcmp(name, "sqrt") == 0)   { opcode = OP_F64_SQRT;  btype = CT_DOUBLE; }
-                else if (strcmp(name, "fabs") == 0)   { opcode = OP_F64_ABS;   btype = CT_DOUBLE; }
-                else if (strcmp(name, "floor") == 0)  { opcode = OP_F64_FLOOR; btype = CT_DOUBLE; }
-                else if (strcmp(name, "ceil") == 0)   { opcode = OP_F64_CEIL;  btype = CT_DOUBLE; }
-                else if (strcmp(name, "trunc") == 0)  { opcode = OP_F64_TRUNC; btype = CT_DOUBLE; }
-                else if (strcmp(name, "fmin") == 0)   { opcode = OP_F64_MIN; btype = CT_DOUBLE; nargs = 2; }
-                else if (strcmp(name, "fmax") == 0)   { opcode = OP_F64_MAX; btype = CT_DOUBLE; nargs = 2; }
-                if (opcode) {
-                    next_token(); /* skip '(' */
-                    CType at = assignment_expr();
-                    emit_coerce(at, btype);
-                    if (nargs == 2) {
-                        expect(TOK_COMMA);
-                        CType at2 = assignment_expr();
-                        emit_coerce(at2, btype);
-                    }
-                    expect(TOK_RPAREN);
-                    emit_op(opcode);
-                    expr_set_scalar_type(btype);
-                    return btype;
-                }
-            }
-
-            /* Look up function */
-            Symbol *fn = find_sym(name);
-            if (!fn) {
-                error_fmt("undefined function '%s'", name);
-                /* Skip arguments */
-                next_token();
-                int depth = 1;
-                while (tok != TOK_EOF && depth > 0) {
-                    if (tok == TOK_LPAREN) depth++;
-                    if (tok == TOK_RPAREN) depth--;
-                    next_token();
-                }
-                expr_set_scalar_type(CT_INT);
-                return CT_INT;
-            }
-
-            next_token(); /* skip '(' */
-            /* Parse arguments */
-            int nargs = 0;
-            while (tok != TOK_RPAREN && tok != TOK_EOF) {
-                if (nargs > 0) expect(TOK_COMMA);
-                CType at = assignment_expr();
-                /* Coerce argument to expected type */
-                if (nargs < fn->param_count) {
-                    CType expected = fn->param_types[nargs];
-                    emit_coerce(at, expected);
-                }
-                nargs++;
-            }
-            expect(TOK_RPAREN);
-
-            if (nargs != fn->param_count) {
-                error_fmt("function '%s' expects %d args, got %d", name, fn->param_count, nargs);
-            }
-
-            if (fn->kind == SYM_IMPORT) {
-                emit_call(fn->imp_id);
-            } else if (fn->kind == SYM_FUNC) {
-                emit_call(fn->idx);
-            } else {
-                error_fmt("'%s' is not callable", name);
-            }
-
-            expr_set_scalar_type(fn->ctype);
-            return fn->ctype;
-        }
-
-        /* Variable reference */
-        Symbol *sym = find_sym(name);
         if (!sym) {
-            error_fmt("undefined variable '%s'", name);
+            error_fmt("undefined variable '%s'", cw_prev_sval());
             emit_i32_const(0);
-            expr_set_scalar_type(CT_INT);
-            return CT_INT;
+            return set_scalar(CT_INT);
         }
-        if (sym->kind == SYM_LOCAL) {
-            emit_sym_load(sym);
-            last_var_sym = sym;  /* Track for potential postfix ++/-- */
-            expr_last_is_ptr = type_is_pointer(sym->type_info) || type_is_array(sym->type_info);
-            expr_last_elem_size = expr_last_is_ptr ? type_element_size(sym->type_info) : ctype_sizeof(sym->ctype);
-            expr_last_has_type = 1;
-            expr_last_type = sym->type_info;
-        } else if (sym->kind == SYM_GLOBAL) {
-            emit_sym_load(sym);
-            last_var_sym = sym;  /* Track for potential postfix ++/-- */
-            expr_last_is_ptr = type_is_pointer(sym->type_info) || type_is_array(sym->type_info);
-            expr_last_elem_size = expr_last_is_ptr ? type_element_size(sym->type_info) : ctype_sizeof(sym->ctype);
-            expr_last_has_type = 1;
-            expr_last_type = sym->type_info;
-        } else if (sym->kind == SYM_IMPORT) {
-            /* Calling import as a variable? Shouldn't happen. */
-            error_fmt("'%s' is a function, not a variable", name);
-            emit_i32_const(0);
-            expr_set_scalar_type(CT_INT);
-            return CT_INT;
-        } else if (sym->kind == SYM_FUNC) {
-            /* Function pointer — not supported */
-            error_fmt("function pointers not supported");
-            emit_i32_const(0);
-            expr_set_scalar_type(CT_INT);
-            return CT_INT;
+        if (sym->kind == SYM_LOCAL || sym->kind == SYM_GLOBAL) {
+            lv_from_sym(sym);
+            return type_value_ctype(sym->type_info);
         }
-        return sym->ctype;
+        /* a function or import used as a value */
+        error_fmt("'%s' is a function, not a variable (function pointers are not supported)",
+                  sym->name);
+        emit_i32_const(0);
+        return set_scalar(CT_INT);
     }
 
     error_fmt("unexpected token %s in expression", tok_name(tok));
     next_token();
     emit_i32_const(0);
-    expr_set_scalar_type(CT_INT);
-    return CT_INT;
+    return set_scalar(CT_INT);
 }
 
-/* Helper: emit load for a symbol */
-static void emit_sym_load(Symbol *sym) {
-    if (sym->kind == SYM_LOCAL) {
-        if (sym->is_mem_backed) {
-            emit_i32_const(sym->mem_off);
-            emit_mem_load_for_ctype(sym->ctype);
-        } else {
-            emit_local_get(sym->idx);
-        }
-    } else if (sym->kind == SYM_GLOBAL) {
-        if (sym->is_mem_backed) {
-            emit_i32_const(sym->mem_off);
-            emit_mem_load_for_ctype(sym->ctype);
-        } else {
-            emit_global_get(sym->idx);
-        }
+/* .field / ->field: the struct's address is on the stack. */
+static CType member_access(TypeInfo st, int base_const) {
+    if (tok != TOK_NAME) {
+        error_at("expected field name after '.' or '->'");
+        return set_scalar(CT_INT);
     }
-}
-
-/* Helper: emit store for a symbol */
-static void emit_sym_store(Symbol *sym) {
-    if (sym->kind == SYM_LOCAL) {
-        if (sym->is_mem_backed) {
-            int tmp = alloc_local(ctype_to_wasm(sym->ctype));
-            emit_local_set(tmp);
-            emit_i32_const(sym->mem_off);
-            emit_local_get(tmp);
-            emit_mem_store_for_ctype(sym->ctype);
-        } else {
-            emit_local_set(sym->idx);
-        }
-    } else if (sym->kind == SYM_GLOBAL) {
-        if (sym->is_mem_backed) {
-            int tmp = alloc_local(ctype_to_wasm(sym->ctype));
-            emit_local_set(tmp);
-            emit_i32_const(sym->mem_off);
-            emit_local_get(tmp);
-            emit_mem_store_for_ctype(sym->ctype);
-        } else {
-            emit_global_set(sym->idx);
-        }
-    }
-}
-
-/* Resolve a member access: given a struct type and member name, emit the
- * field-offset addition and record the resulting lvalue. Address must already
- * be on top of the stack. On success, the member's value is loaded and
- * lvalue_addr_local is set so assignment can write back. */
-static CType emit_member_access(TypeInfo struct_type, const char *name) {
-    int sid = struct_type.struct_id;
-    if (sid < 0) {
+    int sid = st.struct_id;
+    if (sid < 0 || !struct_types[sid].complete) {
         error_at("member access on incomplete struct");
-        expr_set_scalar_type(CT_INT);
-        return CT_INT;
+        next_token();
+        return set_scalar(CT_INT);
     }
-    int fidx = struct_find_field(sid, name);
+    int fidx = struct_find_field(sid, tok_sval);
     if (fidx < 0) {
-        error_fmt("struct %s has no field '%s'", struct_types[sid].tag, name);
-        expr_set_scalar_type(CT_INT);
-        return CT_INT;
+        error_fmt("struct %s has no field '%s'", struct_types[sid].tag, tok_sval);
+        next_token();
+        return set_scalar(CT_INT);
     }
+    next_token();
     StructField *f = &struct_types[sid].fields[fidx];
-    /* Stack: [struct_base_addr] */
-    if (f->offset != 0) {
-        emit_i32_const(f->offset);
-        emit_op(OP_I32_ADD);
-    }
-    /* Stack: [member_addr] */
-
-    /* Determine the resulting field type and how to handle it */
-    TypeInfo ft = f->type;
-
-    if (type_is_array(ft)) {
-        /* Array member: evaluates to the member's address (array decay).
-         * Do NOT load; treat as a pointer value. Also DO NOT record an
-         * lvalue (arrays are not assignable). */
-        lvalue_addr_local = -1;
-        last_var_sym = NULL;
-        expr_last_has_type = 1;
-        expr_last_type = type_decay(ft);
-        expr_last_is_ptr = 1;
-        expr_last_elem_size = type_element_size(expr_last_type);
-        return CT_INT;
-    }
-
-    if (type_is_struct(ft)) {
-        /* Nested struct member: address stays on stack, result is a struct
-         * value. No load, no lvalue tracking — user must chain with . or ->. */
-        lvalue_addr_local = -1;
-        last_var_sym = NULL;
-        expr_last_has_type = 1;
-        expr_last_type = ft;
-        expr_last_is_ptr = 0;
-        expr_last_elem_size = struct_types[ft.struct_id].size;
-        return CT_STRUCT;
-    }
-
-    /* Scalar or pointer field: save address as lvalue, then load the value */
-    CType field_ct = type_base_ctype(ft);
-    /* Pointer-to-anything reads as i32 via i32.load */
-    if (type_is_pointer(ft)) field_ct = CT_INT;
-
-    lvalue_addr_local = alloc_local(WASM_I32);
-    emit_local_set(lvalue_addr_local);
-    lvalue_type = field_ct;
-    last_var_sym = NULL;
-
-    emit_local_get(lvalue_addr_local);
-    emit_mem_load_for_ctype(field_ct);
-
-    expr_last_has_type = 1;
-    expr_last_type = ft;
-    expr_last_is_ptr = type_is_pointer(ft);
-    expr_last_elem_size = expr_last_is_ptr ? type_element_size(ft) : ctype_sizeof(field_ct);
-    return field_ct;
+    emit_add_const(f->offset);
+    return lv_from_addr(f->type, base_const);
 }
 
 /* ---- Postfix expressions: a++, a--, subscript, .field, ->field ---- */
-static CType postfix_expr(void) {
-    last_var_sym = NULL;  /* Clear last variable tracking */
-    lvalue_addr_local = -1;  /* Clear lvalue tracking */
-    CType t = primary_expr();
+static CType postfix_lv(void) {
+    CType t = primary_lv();
 
-    while (tok == TOK_INC || tok == TOK_DEC || tok == TOK_LBRACKET ||
-           tok == TOK_DOT || tok == TOK_ARROW) {
-        if (tok == TOK_DOT || tok == TOK_ARROW) {
-            int is_arrow = (tok == TOK_ARROW);
+    for (;;) {
+        if (tok == TOK_DOT) {
             next_token();
-            if (tok != TOK_NAME) {
-                error_at("expected field name after '.' or '->'");
-                expr_set_scalar_type(CT_INT);
-                t = CT_INT;
+            int base_const = lv.is_const;
+            t = rvalue(t);          /* a struct's value is its address */
+            if (!type_is_struct(ex_type)) {
+                error_at("'.' requires a struct operand");
+                if (tok == TOK_NAME) next_token();
+                t = set_scalar(CT_INT);
                 continue;
             }
-            char fname[32];
-            {
-                int fnlen = (int)strlen(tok_sval);
-                if (fnlen > (int)sizeof(fname) - 1) fnlen = (int)sizeof(fname) - 1;
-                memcpy(fname, tok_sval, fnlen);
-                fname[fnlen] = 0;
-            }
+            t = member_access(ex_type, base_const);
+        } else if (tok == TOK_ARROW) {
             next_token();
-
-            TypeInfo cur = expr_last_has_type ? expr_last_type : type_base(t);
-
-            if (is_arrow) {
-                /* left is pointer-to-struct → already an address on stack */
-                if (!type_is_struct_ptr(cur)) {
-                    /* If it's a plain i32 and user wrote ->, we can't resolve
-                     * the struct. Error out clearly. */
-                    error_at("'->' requires a pointer-to-struct operand");
-                    expr_set_scalar_type(CT_INT);
-                    t = CT_INT;
-                    continue;
-                }
-                TypeInfo inner = type_deref(cur);
-                t = emit_member_access(inner, fname);
-            } else {
-                /* '.' requires a struct lvalue: stack currently holds the
-                 * base address (because emit_sym_load of a struct-val sym
-                 * pushes the base pointer, same as reading an array's base). */
-                if (!type_is_struct(cur)) {
-                    error_at("'.' requires a struct operand");
-                    expr_set_scalar_type(CT_INT);
-                    t = CT_INT;
-                    continue;
-                }
-                t = emit_member_access(cur, fname);
+            t = rvalue(t);
+            TypeInfo pt = type_decay(ex_type);
+            if (!type_is_struct_ptr(pt) || pt.depth != 1) {
+                error_at("'->' requires a pointer-to-struct operand");
+                if (tok == TOK_NAME) next_token();
+                t = set_scalar(CT_INT);
+                continue;
             }
-            continue;
-        }
-
-        if (tok == TOK_LBRACKET) {
+            t = member_access(type_deref(pt), 0);
+        } else if (tok == TOK_LBRACKET) {
             /* Array subscript: ptr[index] or arr[index] */
-            TypeInfo container = expr_last_has_type ? expr_last_type : type_base(t);
-            if (type_is_array(container)) container = type_decay(container);
+            next_token();
+            int base_const = lv.is_const && type_is_array(lv.type);
+            t = rvalue(t);
+            TypeInfo container = type_decay(ex_type);
+            CType idx = expr();
+            expect(TOK_RBRACKET);
             if (!type_is_pointer(container)) {
                 error_at("subscript requires pointer/array expression");
-                next_token();
-                (void)prec_expr(1);
-                expect(TOK_RBRACKET);
-                emit_i32_const(0);
-                expr_set_scalar_type(CT_INT);
-                t = CT_INT;
+                t = set_scalar(CT_INT);
                 continue;
             }
-            TypeInfo elem_type = type_deref(container);
-            int elem_size = type_sizeof(elem_type);
-            next_token();
-            CType idx = prec_expr(1);
-            expect(TOK_RBRACKET);
-            
-            /* Compute element address: base + index * sizeof(element) */
-            /* For now, assume all elements are 4 bytes (int/pointer) */
-            if (idx != CT_INT) emit_coerce(idx, CT_INT);
-            emit_i32_const(elem_size);
-            emit_op(OP_I32_MUL);
-            emit_op(OP_I32_ADD);
-
-            if (type_is_array(elem_type)) {
-                /* a[i] where element is array => decay to pointer for chaining a[i][j]. */
-                expr_last_has_type = 1;
-                expr_last_type = type_decay(elem_type);
-                expr_last_is_ptr = 1;
-                expr_last_elem_size = type_element_size(expr_last_type);
-                t = CT_INT;
-                last_var_sym = NULL;
-            } else if (type_is_struct(elem_type)) {
-                /* a[i] where element is a struct: leave the element's base
-                 * address on the stack so a following .field can offset into
-                 * it (same contract as emit_member_access for nested structs).
-                 * Do NOT load and do NOT record a scalar lvalue. */
-                lvalue_addr_local = -1;
-                last_var_sym = NULL;
-                expr_last_has_type = 1;
-                expr_last_type = elem_type;
-                expr_last_is_ptr = 0;
-                expr_last_elem_size = struct_types[elem_type.struct_id].size;
-                t = CT_STRUCT;
-            } else {
-                /* Scalar element: keep lvalue address and load value. */
-                lvalue_addr_local = alloc_local(WASM_I32);
-                emit_local_set(lvalue_addr_local);
-                lvalue_type = type_base_ctype(elem_type);
-
-                emit_local_get(lvalue_addr_local);
-                emit_mem_load_for_ctype(lvalue_type);
-                expr_last_has_type = 1;
-                expr_last_type = elem_type;
-                expr_last_is_ptr = 0;
-                expr_last_elem_size = ctype_sizeof(lvalue_type);
-                t = lvalue_type;
-                last_var_sym = NULL;
+            TypeInfo elem = type_deref(container);
+            if (elem.depth == 0 && elem.base == CT_VOID) {
+                error_at("cannot subscript a void pointer");
+                t = set_scalar(CT_INT);
+                continue;
             }
-        } else {
-            /* Postfix ++ or -- */
+            /* element address: base + index * sizeof(element) */
+            cw_coerce(idx, CT_INT);
+            emit_scale(type_sizeof(elem));
+            (void)fold_or_emit(TOK_PLUS, CT_INT);
+            t = lv_from_addr(elem, base_const);
+        } else if (tok == TOK_INC || tok == TOK_DEC) {
             int is_inc = (tok == TOK_INC);
             next_token();
-            
-            /* Check if primary expression was a simple variable */
-            if (last_var_sym) {
-                Symbol *sym = last_var_sym;
-                if (sym->is_const) {
-                    error_fmt("modification of const variable '%s'", sym->name);
-                }
-                
-                /* Postfix: result is the old value, then increment/decrement */
-                /* Stack currently has the old value from primary_expr */
-                
-                /* Generate: old_value, compute new value, store, (old value remains as result) */
-                /* We need: load var again, +/- 1, store */
-                emit_sym_load(sym);  /* Load value again */
-                
-                if (sym->ctype == CT_DOUBLE) {
-                    emit_f64_const(1.0);
-                    emit_op(is_inc ? OP_F64_ADD : OP_F64_SUB);
-                } else if (sym->ctype == CT_FLOAT) {
-                    emit_f32_const(1.0f);
-                    emit_op(is_inc ? OP_F32_ADD : OP_F32_SUB);
-                } else if (sym->ctype == CT_LONG_LONG || sym->ctype == CT_ULONG_LONG) {
-                    emit_i64_const(1);
-                    emit_op(is_inc ? OP_I64_ADD : OP_I64_SUB);
-                } else {
-                    int step = 1;
-                    if (type_is_pointer(sym->type_info))
-                        step = type_element_size(sym->type_info);
-                    emit_i32_const(step);
-                    emit_op(is_inc ? OP_I32_ADD : OP_I32_SUB);
-                }
-                emit_sym_store(sym);
-                /* Old value is still on stack as result */
-                t = sym->ctype;
-                last_var_sym = NULL;  /* Consumed */
-                expr_last_is_ptr = 0;
-            } else {
-                /* Not a variable - check if we can recover or need to error */
-                error_at("postfix ++/-- requires a variable");
-                /* Try to continue parsing */
-            }
+            t = incdec(is_inc, 1);
+        } else {
+            break;
         }
     }
     return t;
 }
 
-/* Try to fold -CONST by rewriting fold_b in-place with the negated value.
- * Returns 1 if the constant was rewritten, leaving fold_p/fold_a untouched so
- * an enclosing binary op can still fold against the predecessor slots. */
-static int try_fold_unary_neg(CType t) {
-    if (!fold_b.valid || fold_b.buf != CODE || fold_b.buf_end != CODE->len) return 0;
-    FoldSlot saved_p = fold_p, saved_a = fold_a;
-    int ok = 0;
-    if (t == CT_FLOAT && fold_b.valid == 3) {
-        float v = -fold_b.fval32;
-        CODE->len = fold_b.buf_start;
-        fold_b.valid = 0;
-        emit_f32_const(v);
-        ok = 1;
-    } else if (t == CT_DOUBLE && fold_b.valid == 4) {
-        double v = -fold_b.fval64;
-        CODE->len = fold_b.buf_start;
-        fold_b.valid = 0;
-        emit_f64_const(v);
-        ok = 1;
-    } else if ((t == CT_LONG_LONG || t == CT_ULONG_LONG) && fold_b.valid == 2) {
-        int64_t v = (int64_t)(0 - (uint64_t)fold_b.ival64);
-        CODE->len = fold_b.buf_start;
-        fold_b.valid = 0;
-        emit_i64_const(v);
-        ok = 1;
-    } else if (fold_b.valid == 1 &&
-               (t == CT_INT || t == CT_UINT || t == CT_CHAR || t == CT_UCHAR)) {
-        int32_t v = (int32_t)(0 - (uint32_t)fold_b.ival32);
-        CODE->len = fold_b.buf_start;
-        fold_b.valid = 0;
-        emit_i32_const(v);
-        ok = 1;
-    }
-    if (ok) { fold_p = saved_p; fold_a = saved_a; }
-    return ok;
-}
-
 /* ---- Unary expressions ---- */
-static CType unary_expr(void) {
+
+static CType unary_ops(void) {
     if (tok == TOK_MINUS) {
         next_token();
         CType t = unary_expr();
-        if (try_fold_unary_neg(t)) {
-            expr_last_is_ptr = 0;
-            if (t == CT_FLOAT || t == CT_DOUBLE ||
-                t == CT_LONG_LONG || t == CT_ULONG_LONG) return t;
-            return (t == CT_UINT) ? CT_UINT : CT_INT;
-        }
-        if (t == CT_FLOAT) { emit_op(OP_F32_NEG); return CT_FLOAT; }
-        if (t == CT_DOUBLE) { emit_op(OP_F64_NEG); return CT_DOUBLE; }
-        if (t == CT_LONG_LONG || t == CT_ULONG_LONG) {
+        if (t == CT_VOID || t == CT_STRUCT) { cw_coerce(t, CT_INT); return set_scalar(CT_INT); }
+        if (t == CT_CHAR || t == CT_UCHAR || t == CT_CONST_STR) t = CT_INT;
+        if (tail_is_const()) {
+            ConstVal v = slot_value(&fold_b, t);
+            if (ctype_is_float(t)) v.f = -v.f;
+            else v.i = (int64_t)(0 - (uint64_t)v.i);
+            (void)const_convert(&v, t);
+            replace_tail_const(&v);
+        } else if (t == CT_FLOAT) {
+            emit_op(OP_F32_NEG);
+        } else if (t == CT_DOUBLE) {
+            emit_op(OP_F64_NEG);
+        } else if (ctype_is_i64(t)) {
             emit_i64_const(-1);
             emit_op(OP_I64_MUL);
-            return t;
+        } else {
+            emit_i32_const(-1);
+            emit_op(OP_I32_MUL);
         }
-        /* i32: val * -1 */
-        emit_i32_const(-1);
-        emit_op(OP_I32_MUL);
-        expr_last_is_ptr = 0;
-        return (t == CT_UINT) ? CT_UINT : CT_INT;
+        return set_scalar(t);
     }
     if (tok == TOK_BANG) {
         next_token();
         CType t = unary_expr();
-        if (t == CT_FLOAT) { emit_coerce_i32(CT_FLOAT); }
-        else if (t == CT_DOUBLE) { emit_coerce_i32(CT_DOUBLE); }
-        else if (t == CT_LONG_LONG || t == CT_ULONG_LONG) { emit_op(OP_I64_EQZ); return CT_INT; }
-        emit_op(OP_I32_EQZ);
-        expr_last_is_ptr = 0;
-        return CT_INT;
+        if (t == CT_VOID || t == CT_STRUCT) { cw_coerce(t, CT_INT); return set_scalar(CT_INT); }
+        if (ctype_to_wasm(t) == WASM_I32) t = CT_INT;
+        if (tail_is_const() || ctype_is_float(t)) {
+            /* !x is x == 0: comparing keeps 0.5 false and NaN false */
+            cw_emit_zero(t);
+            (void)fold_or_emit(TOK_EQ, t);
+        } else {
+            emit_op(ctype_is_i64(t) ? OP_I64_EQZ : OP_I32_EQZ);
+        }
+        return set_scalar(CT_INT);
     }
     if (tok == TOK_TILDE) {
         next_token();
         CType t = unary_expr();
-        if (t == CT_LONG_LONG || t == CT_ULONG_LONG) {
+        if (!ctype_is_i64(t)) {
+            CType to = (t == CT_UINT) ? CT_UINT : CT_INT;
+            cw_coerce(t, to);
+            t = to;
+        }
+        if (tail_is_const()) {
+            ConstVal v = slot_value(&fold_b, t);
+            v.i = ~v.i;
+            (void)const_convert(&v, t);
+            replace_tail_const(&v);
+        } else if (ctype_is_i64(t)) {
             emit_i64_const(-1);
             emit_op(OP_I64_XOR);
-            return t;
+        } else {
+            emit_i32_const(-1);
+            emit_op(OP_I32_XOR);
         }
-        if (t != CT_INT && t != CT_UINT) emit_coerce(t, CT_INT);
-        emit_i32_const(-1);
-        emit_op(OP_I32_XOR);
-        expr_last_is_ptr = 0;
-        return (t == CT_UINT) ? CT_UINT : CT_INT;
+        return set_scalar(t);
     }
     if (tok == TOK_AMP) {
-        /* Address-of operator & */
+        /* Address-of: whatever the operand is, it has to be an lvalue, and
+         * its address is what the pending lvalue already describes. */
         next_token();
-        if (tok == TOK_STAR) {
-            /* &*p => p */
-            next_token();
-            (void)unary_expr();
-            if (lvalue_addr_local < 0) {
-                error_at("expected addressable expression after &*");
-                emit_i32_const(0);
-                expr_set_scalar_type(CT_INT);
-                return CT_INT;
-            }
-            emit_drop();
-            emit_local_get(lvalue_addr_local);
-            expr_last_is_ptr = 1;
-            expr_last_has_type = 1;
-            expr_last_type = type_pointer(type_base(lvalue_type));
-            expr_last_elem_size = type_element_size(expr_last_type);
-            return CT_INT;
-        }
-
-        if (tok != TOK_NAME) {
-            error_at("expected variable after &");
+        CType t = unary_lv();
+        TypeInfo ty = lv.type;
+        if (lv.kind == LV_NONE) {
+            error_at("'&' needs a variable, array element, field or *pointer");
+            cw_discard(t);
             emit_i32_const(0);
-            expr_set_scalar_type(CT_INT);
-            return CT_INT;
+            return set_scalar(CT_INT);
         }
-
-        char name[64];
-        strncpy(name, tok_sval, sizeof(name) - 1); name[sizeof(name) - 1] = 0;
-        next_token();
-        Symbol *sym = find_sym(name);
-        if (!sym) {
-            error_fmt("undefined variable '%s'", name);
+        if (lv.kind == LV_LOCAL || lv.kind == LV_GLOBAL) {
+            /* Variables whose address is taken are given memory when they
+             * are declared (cw_addr_taken); this one was not found then:
+             * the '&' is hidden in a macro, or is in a file included after
+             * the declaration. */
+            if (!cw_no_side_effects)
+                error_fmt("cannot take the address of '%s' here: write '&%s' directly (not "
+                          "through a macro), in the file that declares it or one included before",
+                          lv.sym->name, lv.sym->name);
             emit_i32_const(0);
-            expr_set_scalar_type(CT_INT);
-            return CT_INT;
+        } else if (lv.kind != LV_ADDR) {
+            cw_emit_sym_addr(lv.sym);
         }
-
-        TypeInfo cur = sym->type_info;
-
-        if (type_is_array(cur)) {
-            if (sym->kind == SYM_LOCAL) {
-                emit_local_get(sym->idx);
-            } else if (sym->kind == SYM_GLOBAL) {
-                emit_i32_const(sym->init_ival);
-            } else {
-                error_fmt("cannot take address of '%s'", name);
-                emit_i32_const(0);
-                expr_set_scalar_type(CT_INT);
-                return CT_INT;
-            }
-        } else if (type_is_struct(cur)) {
-            /* Struct-by-value local/global: base address lives in the i32
-             * local/global slot. Just push it — it IS the address. */
-            if (sym->kind == SYM_LOCAL) {
-                emit_local_get(sym->idx);
-            } else if (sym->kind == SYM_GLOBAL) {
-                emit_global_get(sym->idx);
-            } else {
-                error_fmt("cannot take address of '%s'", name);
-                emit_i32_const(0);
-                expr_set_scalar_type(CT_INT);
-                return CT_INT;
-            }
-        } else if (type_is_pointer(cur)) {
-            if (sym->kind == SYM_LOCAL) {
-                ensure_local_mem_backed(sym);
-                emit_i32_const(sym->mem_off);
-            }
-            else if (sym->kind == SYM_GLOBAL) {
-                if (sym->is_mem_backed) {
-                    emit_i32_const(sym->mem_off);
-                } else {
-                    error_fmt("address-of global pointer variable '%s' is not supported", name);
-                    emit_i32_const(0);
-                    expr_set_scalar_type(CT_INT);
-                    return CT_INT;
-                }
-            }
-            else {
-                error_fmt("cannot take address of '%s'", name);
-                emit_i32_const(0);
-                expr_set_scalar_type(CT_INT);
-                return CT_INT;
-            }
-        } else {
-            if (sym->kind == SYM_GLOBAL) {
-                if (sym->is_mem_backed) {
-                    emit_i32_const(sym->mem_off);
-                } else {
-                    error_fmt("address-of global scalar variable '%s' is not supported", name);
-                    emit_i32_const(0);
-                    expr_set_scalar_type(CT_INT);
-                    return CT_INT;
-                }
-            } else {
-                ensure_local_mem_backed(sym);
-                emit_i32_const(sym->mem_off);
-            }
-        }
-
-        /* Support &arr[i][j] style address expressions directly. */
-        while (tok == TOK_LBRACKET) {
-            TypeInfo container = cur;
-            if (type_is_array(container)) container = type_decay(container);
-            if (!type_is_pointer(container)) {
-                error_at("subscript requires pointer/array expression");
-                break;
-            }
-            TypeInfo elem = type_deref(container);
-            int elem_size = type_sizeof(elem);
-
-            next_token();
-            CType idx = prec_expr(1);
-            expect(TOK_RBRACKET);
-            if (idx != CT_INT) emit_coerce(idx, CT_INT);
-            emit_i32_const(elem_size);
-            emit_op(OP_I32_MUL);
-            emit_op(OP_I32_ADD);
-            cur = elem;
-        }
-
-        expr_last_is_ptr = 1;
-        expr_last_has_type = 1;
-        expr_last_type = type_pointer(cur);
-        expr_last_elem_size = type_element_size(expr_last_type);
-        return CT_INT;  /* Pointers are i32 */
+        lv_clear();
+        /* &array has the array's address; when the type would nest too
+         * deep, a pointer to its first element is the same address */
+        ex_type = (ty.depth >= MAX_TYPE_DEPTH - 1) ? type_decay(ty) : type_pointer(ty);
+        return CT_INT;
     }
     if (tok == TOK_STAR) {
-        /* Dereference operator * */
+        /* Dereference: the pointer's value becomes the address of a
+         * pending lvalue of the pointed-to type. */
         next_token();
-        lvalue_addr_local = -1;  /* Clear previous lvalue */
         CType t = unary_expr();
-        TypeInfo container = expr_last_has_type ? expr_last_type : type_pointer(type_base(t));
-        if (type_is_array(container)) container = type_decay(container);
-        if (!type_is_pointer(container)) {
-            /* Fallback: legacy pointer-as-i32 behavior. */
-            if (t == CT_INT || t == CT_UINT || t == CT_CONST_STR) {
-                container = type_pointer(type_base(CT_INT));
+        TypeInfo pt = type_decay(ex_type);
+        if (!type_is_pointer(pt)) {
+            /* A plain integer used as an address is read as int *. */
+            if (t == CT_INT || t == CT_UINT) {
+                pt = type_pointer(type_base(CT_INT));
             } else {
                 error_at("cannot dereference non-pointer expression");
+                cw_discard(t);
                 emit_i32_const(0);
-                expr_set_scalar_type(CT_INT);
-                return CT_INT;
+                return set_scalar(CT_INT);
             }
         }
-        TypeInfo elem = type_deref(container);
-        CType elem_ct = type_base_ctype(elem);
-        /* t should be a pointer type (int for now) */
-        /* Save address for potential lvalue assignment */
-        lvalue_addr_local = alloc_local(WASM_I32);
-        emit_local_set(lvalue_addr_local);
-        lvalue_type = elem_ct;
-        last_var_sym = NULL;  /* Not a simple variable */
-        expr_last_is_ptr = 0;
-        expr_last_has_type = 1;
-        expr_last_type = elem;
-        expr_last_elem_size = type_is_pointer(elem) || type_is_array(elem) ? type_element_size(elem) : ctype_sizeof(elem_ct);
-        /* Load from the computed address */
-        emit_local_get(lvalue_addr_local);
-        emit_mem_load_for_ctype(elem_ct);
-        return elem_ct;
+        TypeInfo elem = type_deref(pt);
+        if (elem.depth == 0 && elem.base == CT_VOID) {
+            error_at("cannot dereference a void pointer (cast it first)");
+            elem = type_base(CT_INT);
+        }
+        return lv_from_addr(elem, 0);
     }
     if (tok == TOK_INC || tok == TOK_DEC) {
-        /* Pre-increment/decrement */
         int is_inc = (tok == TOK_INC);
         next_token();
-        if (tok != TOK_NAME) {
-            error_at("expected variable after ++/--");
-            emit_i32_const(0);
-            return CT_INT;
-        }
-        char name[64];
-        strncpy(name, tok_sval, sizeof(name) - 1); name[sizeof(name) - 1] = 0;
-        next_token();
-        Symbol *sym = find_sym(name);
-        if (!sym) { error_fmt("undefined variable '%s'", name); emit_i32_const(0); return CT_INT; }
-        if (sym->is_const) error_fmt("modification of const variable '%s'", name);
-        emit_sym_load(sym);
-        if (sym->ctype == CT_DOUBLE) {
-            emit_f64_const(1.0);
-            emit_op(is_inc ? OP_F64_ADD : OP_F64_SUB);
-        } else if (sym->ctype == CT_FLOAT) {
-            emit_f32_const(1.0f);
-            emit_op(is_inc ? OP_F32_ADD : OP_F32_SUB);
-        } else if (sym->ctype == CT_LONG_LONG || sym->ctype == CT_ULONG_LONG) {
-            emit_i64_const(1);
-            emit_op(is_inc ? OP_I64_ADD : OP_I64_SUB);
-        } else {
-            int step = 1;
-            if (type_is_pointer(sym->type_info))
-                step = type_element_size(sym->type_info);
-            emit_i32_const(step);
-            emit_op(is_inc ? OP_I32_ADD : OP_I32_SUB);
-        }
-        /* Tee so the new value stays on stack and is stored */
-        emit_sym_store_and_reload(sym);
-        expr_last_is_ptr = 0;
-        return sym->ctype;
+        (void)unary_lv();
+        return incdec(is_inc, 0);
     }
     if (tok == TOK_PLUS) {
         next_token();
-        return unary_expr();
+        CType t = unary_expr();
+        if (t == CT_CHAR || t == CT_UCHAR) t = CT_INT;
+        return t;
     }
-    return postfix_expr();
+    return postfix_lv();
 }
 
-/* ---- Binary operators with precedence climbing ---- */
+static CType unary_lv(void) {
+    if (++expr_depth > CW_MAX_EXPR_DEPTH) depth_fatal();
+    if (cw_stack_tight(CW_STACK_RESERVE)) cw_stack_fatal();
+    CType t = unary_ops();
+    expr_depth--;
+    return t;
+}
+
+static CType unary_expr(void) {
+    return rvalue(unary_lv());
+}
+
+/* ================================================================
+ *  Binary operators
+ * ================================================================ */
 
 /* Precedence levels (higher = tighter binding):
  * 1: ||
@@ -1314,249 +1468,131 @@ static int get_prec(int t) {
     }
 }
 
+/* `left op right`, both on the stack, with their full types. This is the
+ * only place a binary operator is compiled: the binary expression and the
+ * compound assignment both come here. */
+static CType binop(int op, CType left, TypeInfo lt, CType right, TypeInfo rt) {
+    if (left == CT_VOID || right == CT_VOID) {
+        error_at("void expression used as operand");
+        return set_scalar(CT_INT);
+    }
+    if (left == CT_STRUCT || right == CT_STRUCT) {
+        error_at("a struct cannot be an operand (use its fields)");
+        return set_scalar(CT_INT);
+    }
+    lt = type_decay(lt);
+    rt = type_decay(rt);
+    int lptr = lt.depth > 0, rptr = rt.depth > 0;
+
+    /* Pointer arithmetic: ptr +/- int, int + ptr, ptr - ptr. */
+    if ((op == TOK_PLUS || op == TOK_MINUS) && (lptr || rptr)) {
+        if (lptr && !rptr) {
+            cw_coerce(right, CT_INT);
+            emit_scale(type_element_size(lt));
+            (void)fold_or_emit(op, CT_INT);
+            ex_type = lt;
+            return CT_INT;
+        }
+        if (rptr && !lptr && op == TOK_PLUS) {
+            int es = type_element_size(rt);
+            if (es != 1 || ctype_to_wasm(left) != WASM_I32) {
+                int tmp = cw_tmp_get(WASM_I32);
+                emit_local_set(tmp);
+                cw_coerce(left, CT_INT);
+                emit_scale(es);
+                emit_local_get(tmp);
+                cw_tmp_put(tmp);
+            }
+            emit_op(OP_I32_ADD);
+            fold_reset();
+            ex_type = rt;
+            return CT_INT;
+        }
+        if (lptr && rptr && op == TOK_MINUS) {
+            int es = type_element_size(lt);
+            emit_op(OP_I32_SUB);
+            fold_reset();
+            if (es > 1) {
+                emit_i32_raw(es);
+                emit_op(OP_I32_DIV_S);
+            }
+            return set_scalar(CT_INT);
+        }
+        error_at("unsupported pointer arithmetic expression");
+        return set_scalar(CT_INT);
+    }
+
+    CType ty, rto;
+    if (op == TOK_LSHIFT || op == TOK_RSHIFT) {
+        /* C11 6.5.7: the result has the type of the promoted left operand;
+         * the count does not take part. */
+        ty = promote(ctype_is_float(left) ? CT_INT : left, CT_INT);
+        rto = ctype_is_i64(ty) ? CT_LONG_LONG : CT_INT;
+    } else if (op == TOK_AMP || op == TOK_PIPE || op == TOK_CARET) {
+        ty = promote(left, right);
+        if (ctype_is_float(ty))
+            ty = (ctype_is_unsigned(left) || ctype_is_unsigned(right)) ? CT_UINT : CT_INT;
+        rto = ty;
+    } else {
+        ty = promote(left, right);
+        rto = ty;
+    }
+    coerce_pair(left, ty, right, rto);
+    return set_scalar(fold_or_emit(op, ty));
+}
+
+/* && and ||: tok is after the operator; the left value is on the stack. */
+static CType logical(int op, CType left, int prec) {
+    int is_and = (op == TOK_AND_AND);
+    if (left == CT_VOID || left == CT_STRUCT) {
+        cw_coerce(left, CT_INT);
+        left = CT_INT;
+    }
+    if (tail_is_const()) {
+        /* The left side is known: one of the two sides is never needed. */
+        ConstVal v = slot_value(&fold_b, left);
+        int truth = ctype_is_float(left) ? (v.f != 0.0) : (v.i != 0);
+        CODE->len = fold_b.buf_start;
+        fold_reset();
+        if (truth == is_and) {
+            emit_bool(prec_expr(prec + 1));
+        } else {
+            (void)parse_discarded(prec + 1);
+            emit_i32_const(is_and ? 0 : 1);
+        }
+        return set_scalar(CT_INT);
+    }
+    cw_emit_truthy(left);
+    emit_if_i32();
+    if (is_and) {
+        emit_bool(prec_expr(prec + 1));
+        emit_else();
+        emit_i32_raw(0);
+    } else {
+        emit_i32_raw(1);
+        emit_else();
+        emit_bool(prec_expr(prec + 1));
+    }
+    emit_end();
+    fold_reset();
+    return set_scalar(CT_INT);
+}
+
 static CType prec_expr_tail(CType left, int min_prec) {
     while (get_prec(tok) >= min_prec) {
-        /* Catch void used as operand */
-        if (left == CT_VOID) {
-            error_at("void expression used as operand");
-            emit_i32_const(0);
-            left = CT_INT;
-        }
         int op = tok;
         int prec = get_prec(op);
         next_token();
 
         /* Short-circuit for && and || */
-        if (op == TOK_AND_AND) {
-            /* left && right: if left is 0, result is 0 without evaluating right */
-            emit_coerce(left, CT_INT);
-            emit_if_i32();
-            CType right = prec_expr(prec + 1);
-            emit_coerce(right, CT_INT);
-            /* Convert to boolean: if nonzero → 1 */
-            emit_op(OP_I32_CONST); buf_sleb(CODE, 0);
-            emit_op(OP_I32_NE);
-            emit_else();
-            emit_i32_const(0);
-            emit_end();
-            left = CT_INT;
-            continue;
-        }
-        if (op == TOK_OR_OR) {
-            emit_coerce(left, CT_INT);
-            emit_if_i32();
-            emit_i32_const(1);
-            emit_else();
-            CType right = prec_expr(prec + 1);
-            emit_coerce(right, CT_INT);
-            emit_op(OP_I32_CONST); buf_sleb(CODE, 0);
-            emit_op(OP_I32_NE);
-            emit_end();
-            left = CT_INT;
+        if (op == TOK_AND_AND || op == TOK_OR_OR) {
+            left = logical(op, left, prec);
             continue;
         }
 
-        int left_is_ptr = expr_last_is_ptr;
-        int left_elem_size = expr_last_elem_size;
+        TypeInfo left_type = ex_type;
         CType right = prec_expr(prec + 1);
-        int right_is_ptr = expr_last_is_ptr;
-        int right_elem_size = expr_last_elem_size;
-        if (right == CT_VOID) {
-            error_at("void expression used as operand");
-            emit_i32_const(0);
-            right = CT_INT;
-            right_is_ptr = 0;
-        }
-
-        /* Pointer arithmetic (lightweight): ptr +/- int, int + ptr, ptr - ptr. */
-        if ((op == TOK_PLUS || op == TOK_MINUS) && (left_is_ptr || right_is_ptr)) {
-            if (left_is_ptr && !right_is_ptr) {
-                emit_coerce(right, CT_INT);
-                emit_i32_const(left_elem_size > 0 ? left_elem_size : 4);
-                emit_op(OP_I32_MUL);
-                emit_op(op == TOK_PLUS ? OP_I32_ADD : OP_I32_SUB);
-                left = CT_INT;
-                expr_last_is_ptr = 1;
-                expr_last_elem_size = left_elem_size > 0 ? left_elem_size : 4;
-                continue;
-            }
-            if (!left_is_ptr && right_is_ptr && op == TOK_PLUS) {
-                int tmp_ptr = alloc_local(WASM_I32);
-                emit_local_set(tmp_ptr); /* pops ptr */
-                emit_coerce(left, CT_INT);
-                emit_i32_const(right_elem_size > 0 ? right_elem_size : 4);
-                emit_op(OP_I32_MUL);
-                emit_local_get(tmp_ptr);
-                emit_op(OP_I32_ADD);
-                left = CT_INT;
-                expr_last_is_ptr = 1;
-                expr_last_elem_size = right_elem_size > 0 ? right_elem_size : 4;
-                continue;
-            }
-            if (left_is_ptr && right_is_ptr && op == TOK_MINUS) {
-                emit_op(OP_I32_SUB);
-                emit_i32_const(left_elem_size > 0 ? left_elem_size : 4);
-                emit_op(OP_I32_DIV_S);
-                left = CT_INT;
-                expr_last_is_ptr = 0;
-                continue;
-            }
-            error_at("unsupported pointer arithmetic expression");
-            left = CT_INT;
-            expr_last_is_ptr = 0;
-            continue;
-        }
-        CType result = promote(left, right);
-
-        /* Constant folding: collapse adjacent-const operand pairs. */
-        if (try_fold_binop(op, &result)) {
-            left = result;
-            expr_last_is_ptr = 0;
-            continue;
-        }
-
-        /* Bitwise and shift ops: coerce each operand from its own type to i32 */
-        int is_bitwise = (op == TOK_AMP || op == TOK_PIPE || op == TOK_CARET ||
-                          op == TOK_LSHIFT || op == TOK_RSHIFT);
-        if (is_bitwise && (result == CT_FLOAT || result == CT_DOUBLE)) {
-            /* right is on top of stack, left is below */
-            emit_coerce_i32(right);
-            int tmp = alloc_local(WASM_I32);
-            emit_local_set(tmp);
-            emit_coerce_i32(left);
-            emit_local_get(tmp);
-            /* Preserve unsigned if either operand was unsigned */
-            result = (ctype_is_unsigned(left) || ctype_is_unsigned(right)) ? CT_UINT : CT_INT;
-        } else {
-        /* Coerce both sides to common type */
-        if (result == CT_FLOAT) {
-            if (right != CT_FLOAT && left == CT_FLOAT) {
-                emit_coerce(right, CT_FLOAT);
-            } else if (left != CT_FLOAT && right == CT_FLOAT) {
-                int tmp = alloc_local(WASM_F32);
-                emit_local_set(tmp);
-                emit_coerce(left, CT_FLOAT);
-                emit_local_get(tmp);
-            }
-        } else if (result == CT_DOUBLE) {
-            if (right != CT_DOUBLE && left == CT_DOUBLE) {
-                emit_promote_f64(right);
-            } else if (left != CT_DOUBLE && right == CT_DOUBLE) {
-                int tmp = alloc_local(WASM_F64);
-                emit_local_set(tmp);
-                emit_promote_f64(left);
-                emit_local_get(tmp);
-            }
-        } else if (result == CT_LONG_LONG || result == CT_ULONG_LONG) {
-            int left_is_i64 = (left == CT_LONG_LONG || left == CT_ULONG_LONG);
-            int right_is_i64 = (right == CT_LONG_LONG || right == CT_ULONG_LONG);
-            if (!right_is_i64 && left_is_i64) {
-                emit_coerce_i64(right);
-            } else if (!left_is_i64 && right_is_i64) {
-                int tmp = alloc_local(WASM_I64);
-                emit_local_set(tmp);
-                emit_coerce_i64(left);
-                emit_local_get(tmp);
-            }
-        }
-        } /* end else (non-bitwise) */
-
-        switch (op) {
-        case TOK_PLUS:
-            emit_op(result == CT_DOUBLE ? OP_F64_ADD : result == CT_FLOAT ? OP_F32_ADD :
-                    (result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_ADD : OP_I32_ADD);
-            break;
-        case TOK_MINUS:
-            emit_op(result == CT_DOUBLE ? OP_F64_SUB : result == CT_FLOAT ? OP_F32_SUB :
-                    (result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_SUB : OP_I32_SUB);
-            break;
-        case TOK_STAR:
-            emit_op(result == CT_DOUBLE ? OP_F64_MUL : result == CT_FLOAT ? OP_F32_MUL :
-                    (result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_MUL : OP_I32_MUL);
-            break;
-        case TOK_SLASH:
-            if (result == CT_DOUBLE) emit_op(OP_F64_DIV);
-            else if (result == CT_FLOAT) emit_op(OP_F32_DIV);
-            else if (result == CT_ULONG_LONG) emit_op(OP_I64_DIV_U);
-            else if (result == CT_LONG_LONG) emit_op(OP_I64_DIV_S);
-            else if (result == CT_UINT) emit_op(OP_I32_DIV_U);
-            else emit_op(OP_I32_DIV_S);
-            break;
-        case TOK_PERCENT:
-            if (result == CT_DOUBLE || result == CT_FLOAT) {
-                /* C11 6.5.5: the operands of '%' shall have integer type. */
-                error_at("invalid operands to binary '%' (floating-point; '%' requires integer operands)");
-                emit_call(result == CT_DOUBLE ? IMP_FMOD : IMP_FMODF);
-            } else if (result == CT_ULONG_LONG) {
-                emit_op(OP_I64_REM_U);
-            } else if (result == CT_LONG_LONG) {
-                emit_op(OP_I64_REM_S);
-            } else if (result == CT_UINT) {
-                emit_op(OP_I32_REM_U);
-            } else {
-                emit_op(OP_I32_REM_S);
-            }
-            break;
-        case TOK_EQ:
-            emit_op(result == CT_DOUBLE ? OP_F64_EQ : result == CT_FLOAT ? OP_F32_EQ :
-                    (result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_EQ : OP_I32_EQ);
-            result = CT_INT;
-            break;
-        case TOK_NE:
-            emit_op(result == CT_DOUBLE ? OP_F64_NE : result == CT_FLOAT ? OP_F32_NE :
-                    (result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_NE : OP_I32_NE);
-            result = CT_INT;
-            break;
-        case TOK_LT:
-            if (result == CT_DOUBLE) emit_op(OP_F64_LT);
-            else if (result == CT_FLOAT) emit_op(OP_F32_LT);
-            else if (result == CT_ULONG_LONG) emit_op(OP_I64_LT_U);
-            else if (result == CT_LONG_LONG) emit_op(OP_I64_LT_S);
-            else if (result == CT_UINT) emit_op(OP_I32_LT_U);
-            else emit_op(OP_I32_LT_S);
-            result = CT_INT;
-            break;
-        case TOK_GT:
-            if (result == CT_DOUBLE) emit_op(OP_F64_GT);
-            else if (result == CT_FLOAT) emit_op(OP_F32_GT);
-            else if (result == CT_ULONG_LONG) emit_op(OP_I64_GT_U);
-            else if (result == CT_LONG_LONG) emit_op(OP_I64_GT_S);
-            else if (result == CT_UINT) emit_op(OP_I32_GT_U);
-            else emit_op(OP_I32_GT_S);
-            result = CT_INT;
-            break;
-        case TOK_LE:
-            if (result == CT_DOUBLE) emit_op(OP_F64_LE);
-            else if (result == CT_FLOAT) emit_op(OP_F32_LE);
-            else if (result == CT_ULONG_LONG) emit_op(OP_I64_LE_U);
-            else if (result == CT_LONG_LONG) emit_op(OP_I64_LE_S);
-            else if (result == CT_UINT) emit_op(OP_I32_LE_U);
-            else emit_op(OP_I32_LE_S);
-            result = CT_INT;
-            break;
-        case TOK_GE:
-            if (result == CT_DOUBLE) emit_op(OP_F64_GE);
-            else if (result == CT_FLOAT) emit_op(OP_F32_GE);
-            else if (result == CT_ULONG_LONG) emit_op(OP_I64_GE_U);
-            else if (result == CT_LONG_LONG) emit_op(OP_I64_GE_S);
-            else if (result == CT_UINT) emit_op(OP_I32_GE_U);
-            else emit_op(OP_I32_GE_S);
-            result = CT_INT;
-            break;
-        case TOK_AMP:    emit_op((result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_AND : OP_I32_AND); break;
-        case TOK_PIPE:   emit_op((result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_OR  : OP_I32_OR);  break;
-        case TOK_CARET:  emit_op((result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_XOR : OP_I32_XOR); break;
-        case TOK_LSHIFT: emit_op((result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_SHL : OP_I32_SHL); break;
-        case TOK_RSHIFT:
-            if (result == CT_ULONG_LONG) emit_op(OP_I64_SHR_U);
-            else if (result == CT_LONG_LONG) emit_op(OP_I64_SHR_S);
-            else if (result == CT_UINT) emit_op(OP_I32_SHR_U);
-            else emit_op(OP_I32_SHR_S);
-            break;
-        }
-
-        left = result;
-        expr_last_is_ptr = 0;
+        left = binop(op, left, left_type, right, ex_type);
     }
     return left;
 }
@@ -1566,343 +1602,242 @@ static CType prec_expr(int min_prec) {
     return prec_expr_tail(left, min_prec);
 }
 
-/* ---- Ternary and assignment ---- */
+/* ================================================================
+ *  Ternary and assignment
+ * ================================================================ */
 
-CType assignment_expr(void) {
-    /* Fast path for simple name-based assignment forms to avoid
-     * pre-loading the lvalue on stack. */
-    if (tok == TOK_NAME) {
-        char name[64];
-        strncpy(name, tok_sval, sizeof(name) - 1); name[sizeof(name) - 1] = 0;
-        int pt = peek_token();
+/* Insert bytes into the current function's code. fx_mark is the number of
+ * call sites that had been recorded when the code at `pos` was reached:
+ * the ones recorded since are the ones that move. (Going by index, not by
+ * offset: a for-loop's increment is compiled in a buffer of its own, with
+ * offsets that mean nothing here until it is appended.) */
+static void code_insert(int pos, const uint8_t *bytes, int n, int fx_mark) {
+    FuncCtx *f = &func_bufs[cur_func];
+    buf_grow(&f->code, n);
+    memmove(f->code.data + pos + n, f->code.data + pos, (size_t)(f->code.len - pos));
+    memcpy(f->code.data + pos, bytes, (size_t)n);
+    f->code.len += n;
+    for (int i = fx_mark; i < f->ncall_fixups; i++) f->call_fixups[i] += n;
+    cw_code_swapped();
+}
 
-        /* name = expr */
-        if (pt == TOK_ASSIGN) {
-            next_token(); /* skip name */
-            next_token(); /* skip '=' */
-            Symbol *sym = find_sym(name);
-            if (!sym) { error_fmt("undefined variable '%s'", name); return CT_INT; }
-            if (type_is_array(sym->type_info)) { error_fmt("assignment to array '%s' is not allowed", name); return CT_INT; }
-            if (type_is_struct(sym->type_info)) { error_fmt("struct assignment not supported (use field-by-field copy)"); return CT_INT; }
-            if (sym->is_const) error_fmt("assignment to const variable '%s'", name);
-            CType rhs = assignment_expr();
-            /* C11 6.5.16.1: assigning an integer to a pointer requires an
-             * explicit cast; the sole exception is a null pointer constant
-             * (integer constant 0). expr_last_is_ptr still reflects the RHS
-             * here (it is reassigned for the LHS below). */
-            if (type_is_pointer(sym->type_info) && !expr_last_is_ptr
-                && (rhs == CT_INT || rhs == CT_UINT || rhs == CT_CHAR
-                    || rhs == CT_UCHAR || rhs == CT_LONG_LONG
-                    || rhs == CT_ULONG_LONG)
-                && !last_expr_is_const_zero()) {
-                error_fmt("incompatible integer to pointer conversion assigning to '%s' (use an explicit cast)", name);
-            }
-            emit_coerce(rhs, sym->ctype);
-            emit_sym_store_and_reload(sym);
-            expr_last_is_ptr = type_is_pointer(sym->type_info) || type_is_array(sym->type_info);
-            expr_last_elem_size = expr_last_is_ptr ? type_element_size(sym->type_info) : ctype_sizeof(sym->ctype);
-            return sym->ctype;
-        }
+/* Remove n bytes of code at pos; see code_insert for fx_mark. */
+void cw_code_delete(int pos, int n, int fx_mark) {
+    FuncCtx *f = &func_bufs[cur_func];
+    memmove(f->code.data + pos, f->code.data + pos + n, (size_t)(f->code.len - pos - n));
+    f->code.len -= n;
+    for (int i = fx_mark; i < f->ncall_fixups; i++) f->call_fixups[i] -= n;
+    cw_code_swapped();
+}
 
-        /* name OP= expr */
-        if (pt >= TOK_PLUS_EQ && pt <= TOK_RSHIFT_EQ) {
-            next_token(); /* skip name */
-            int aop = tok;
-            next_token(); /* skip op= */
-            Symbol *sym = find_sym(name);
-            if (!sym) { error_fmt("undefined variable '%s'", name); return CT_INT; }
-            if (type_is_array(sym->type_info)) { error_fmt("compound assignment to array '%s' is not allowed", name); return CT_INT; }
-            if (sym->is_const) error_fmt("assignment to const variable '%s'", name);
+/* Is everything emitted since `start` a single constant? Then *out is its
+ * value as a `t`. */
+int cw_tail_const(int start, CType t, ConstVal *out) {
+    if (!tail_is_const() || fold_b.buf_start != start) return 0;
+    *out = slot_value(&fold_b, t);
+    return 1;
+}
 
-            emit_sym_load(sym);
-            CType rhs = assignment_expr();
-            CType result = promote(sym->ctype, rhs);
+static uint8_t wasm_block_type(CType t) {
+    if (t == CT_VOID) return WASM_VOID;
+    return ctype_to_wasm(t);
+}
 
-            if (result == CT_FLOAT && rhs != CT_FLOAT) emit_coerce(rhs, CT_FLOAT);
-            if (result == CT_FLOAT && sym->ctype != CT_FLOAT) {
-                int tmp = alloc_local(ctype_to_wasm(result));
-                emit_local_set(tmp); emit_coerce(sym->ctype, result); emit_local_get(tmp);
-            }
-            if (result == CT_DOUBLE && rhs != CT_DOUBLE) emit_promote_f64(rhs);
-            if (result == CT_DOUBLE && sym->ctype != CT_DOUBLE) {
-                int tmp = alloc_local(WASM_F64);
-                emit_local_set(tmp); emit_promote_f64(sym->ctype); emit_local_get(tmp);
-            }
-            if ((result == CT_LONG_LONG || result == CT_ULONG_LONG) && rhs != CT_LONG_LONG && rhs != CT_ULONG_LONG)
-                emit_coerce_i64(rhs);
-            if ((result == CT_LONG_LONG || result == CT_ULONG_LONG) && sym->ctype != CT_LONG_LONG && sym->ctype != CT_ULONG_LONG) {
-                int tmp = alloc_local(WASM_I64);
-                emit_local_set(tmp); emit_coerce_i64(sym->ctype); emit_local_get(tmp);
-            }
-
-            if (aop == TOK_AMP_EQ || aop == TOK_PIPE_EQ || aop == TOK_CARET_EQ || aop == TOK_LSHIFT_EQ || aop == TOK_RSHIFT_EQ) {
-                if (result == CT_FLOAT || result == CT_DOUBLE) {
-                    emit_coerce_i32(result);
-                    int tmp = alloc_local(WASM_I32);
-                    emit_local_set(tmp); emit_coerce_i32(result); emit_local_get(tmp);
-                    result = CT_INT;
-                }
-            }
-
-            switch (aop) {
-            case TOK_PLUS_EQ:   emit_op(result == CT_DOUBLE ? OP_F64_ADD : result == CT_FLOAT ? OP_F32_ADD : (result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_ADD : OP_I32_ADD); break;
-            case TOK_MINUS_EQ:  emit_op(result == CT_DOUBLE ? OP_F64_SUB : result == CT_FLOAT ? OP_F32_SUB : (result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_SUB : OP_I32_SUB); break;
-            case TOK_STAR_EQ:   emit_op(result == CT_DOUBLE ? OP_F64_MUL : result == CT_FLOAT ? OP_F32_MUL : (result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_MUL : OP_I32_MUL); break;
-            case TOK_SLASH_EQ:  if (result == CT_DOUBLE) emit_op(OP_F64_DIV); else if (result == CT_FLOAT) emit_op(OP_F32_DIV); else if (result == CT_ULONG_LONG) emit_op(OP_I64_DIV_U); else if (result == CT_LONG_LONG) emit_op(OP_I64_DIV_S); else if (result == CT_UINT) emit_op(OP_I32_DIV_U); else emit_op(OP_I32_DIV_S); break;
-            case TOK_PERCENT_EQ:
-                if (result == CT_DOUBLE || result == CT_FLOAT)
-                    error_at("invalid operands to '%=' (floating-point; '%' requires integer operands)");
-                if (result == CT_DOUBLE) emit_call(IMP_FMOD); else if (result == CT_FLOAT) emit_call(IMP_FMODF); else if (result == CT_ULONG_LONG) emit_op(OP_I64_REM_U); else if (result == CT_LONG_LONG) emit_op(OP_I64_REM_S); else if (result == CT_UINT) emit_op(OP_I32_REM_U); else emit_op(OP_I32_REM_S); break;
-            case TOK_AMP_EQ:    emit_op((result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_AND : OP_I32_AND); break;
-            case TOK_PIPE_EQ:   emit_op((result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_OR : OP_I32_OR); break;
-            case TOK_CARET_EQ:  emit_op((result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_XOR : OP_I32_XOR); break;
-            case TOK_LSHIFT_EQ: emit_op((result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_SHL : OP_I32_SHL); break;
-            case TOK_RSHIFT_EQ: if (result == CT_ULONG_LONG) emit_op(OP_I64_SHR_U); else if (result == CT_LONG_LONG) emit_op(OP_I64_SHR_S); else if (result == CT_UINT) emit_op(OP_I32_SHR_U); else emit_op(OP_I32_SHR_S); break;
-            }
-
-            if (result != sym->ctype) emit_coerce(result, sym->ctype);
-            emit_sym_store_and_reload(sym);
-            expr_last_is_ptr = type_is_pointer(sym->type_info) || type_is_array(sym->type_info);
-            expr_last_elem_size = expr_last_is_ptr ? type_element_size(sym->type_info) : ctype_sizeof(sym->ctype);
-            return sym->ctype;
-        }
-
-        /* name++ / name-- */
-        if (pt == TOK_INC || pt == TOK_DEC) {
-            next_token(); /* skip name */
-            int is_inc = (tok == TOK_INC);
-            next_token(); /* skip ++/-- */
-            Symbol *sym = find_sym(name);
-            if (!sym) { error_fmt("undefined variable '%s'", name); emit_i32_const(0); return CT_INT; }
-            if (type_is_array(sym->type_info)) { error_fmt("increment/decrement on array '%s' is not allowed", name); emit_i32_const(0); return CT_INT; }
-            if (sym->is_const) error_fmt("modification of const variable '%s'", name);
-            emit_sym_load(sym); /* old value (result) */
-            emit_sym_load(sym); /* compute new */
-            if (sym->ctype == CT_DOUBLE) { emit_f64_const(1.0); emit_op(is_inc ? OP_F64_ADD : OP_F64_SUB); }
-            else if (sym->ctype == CT_FLOAT) { emit_f32_const(1.0f); emit_op(is_inc ? OP_F32_ADD : OP_F32_SUB); }
-            else if (sym->ctype == CT_LONG_LONG || sym->ctype == CT_ULONG_LONG) { emit_i64_const(1); emit_op(is_inc ? OP_I64_ADD : OP_I64_SUB); }
-            else {
-                int step = 1;
-                if (type_is_pointer(sym->type_info))
-                    step = type_element_size(sym->type_info);
-                emit_i32_const(step); emit_op(is_inc ? OP_I32_ADD : OP_I32_SUB);
-            }
-            emit_sym_store(sym);
-            expr_last_is_ptr = 0;
-            return sym->ctype;
-        }
+/* cond ? a : b — tok is '?', the condition's value is on the stack. */
+static CW_NOINLINE CType ternary(CType cond) {
+    next_token();
+    if (cond == CT_VOID || cond == CT_STRUCT) {
+        cw_coerce(cond, CT_INT);
+        cond = CT_INT;
     }
 
-    /* Save lvalue state before parsing potential lvalue */
-    int saved_lvalue_local = lvalue_addr_local;
-    Symbol *saved_last_var = last_var_sym;
-    CType saved_lvalue_type = lvalue_type;
-    
-    /* Clear lvalue tracking for new expression */
-    lvalue_addr_local = -1;
-    last_var_sym = NULL;
-    
-    /* Parse the left-hand side (could be a simple variable, subscript, or dereference) */
-    CType lhs_type = unary_expr();
-    
-    /* Check for assignment operators */
-    if (tok == TOK_ASSIGN) {
-        /* Simple assignment: lvalue = expr */
-        if (last_var_sym == NULL && lvalue_addr_local < 0) {
-            error_at("left side of assignment is not an lvalue");
-            next_token(); /* skip = */
-            assignment_expr(); /* parse rhs for error recovery */
-            return CT_INT;
-        }
-
-        /* Drop the old value loaded by unary_expr() */
-        if (lhs_type != CT_VOID) emit_drop();
-
-        next_token(); /* skip '=' */
-        CType rhs = assignment_expr();
-        
-        /* Perform assignment using lvalue tracking */
-        if (last_var_sym) {
-            /* Simple variable */
-            if (last_var_sym->is_const) error_fmt("assignment to const variable '%s'", last_var_sym->name);
-            if (type_is_struct(last_var_sym->type_info)) {
-                error_fmt("struct assignment not supported (use field-by-field copy)");
-                return CT_INT;
-            }
-            emit_coerce(rhs, last_var_sym->ctype);
-            emit_sym_store_and_reload(last_var_sym);
-            expr_last_is_ptr = type_is_pointer(last_var_sym->type_info) || type_is_array(last_var_sym->type_info);
-            expr_last_elem_size = expr_last_is_ptr ? type_element_size(last_var_sym->type_info) : ctype_sizeof(last_var_sym->ctype);
-            return last_var_sym->ctype;
-        } else if (lvalue_addr_local >= 0) {
-            /* Complex lvalue (array element or dereferenced pointer) */
-            emit_lvalue_store(rhs);
-            expr_last_is_ptr = 0;
-            return lvalue_type;
-        }
-    }
-
-    /* Compound assignment for complex lvalues: arr[i] += expr, *p -= expr, etc. */
-    if (tok >= TOK_PLUS_EQ && tok <= TOK_RSHIFT_EQ &&
-        (last_var_sym != NULL || lvalue_addr_local >= 0)) {
-        int aop = tok;
-        next_token(); /* skip op= */
-
-        /* Stack: [old_value from unary_expr] */
-        /* Parse rhs */
-        CType rhs = assignment_expr();
-
-        CType var_type = last_var_sym ? last_var_sym->ctype : lvalue_type;
-        CType result = promote(var_type, rhs);
-
-        /* Coerce operands to common type */
-        if (result == CT_FLOAT && rhs != CT_FLOAT) emit_coerce(rhs, CT_FLOAT);
-        if (result == CT_FLOAT && var_type != CT_FLOAT) {
-            int tmp = alloc_local(ctype_to_wasm(result));
-            emit_local_set(tmp); emit_coerce(var_type, result); emit_local_get(tmp);
-        }
-        if (result == CT_DOUBLE && rhs != CT_DOUBLE) emit_promote_f64(rhs);
-        if (result == CT_DOUBLE && var_type != CT_DOUBLE) {
-            int tmp = alloc_local(WASM_F64);
-            emit_local_set(tmp); emit_promote_f64(var_type); emit_local_get(tmp);
-        }
-        if ((result == CT_LONG_LONG || result == CT_ULONG_LONG) && rhs != CT_LONG_LONG && rhs != CT_ULONG_LONG)
-            emit_coerce_i64(rhs);
-        if ((result == CT_LONG_LONG || result == CT_ULONG_LONG) && var_type != CT_LONG_LONG && var_type != CT_ULONG_LONG) {
-            int tmp = alloc_local(WASM_I64);
-            emit_local_set(tmp); emit_coerce_i64(var_type); emit_local_get(tmp);
-        }
-
-        /* Bitwise compound ops coerce float/double to int */
-        if (aop == TOK_AMP_EQ || aop == TOK_PIPE_EQ || aop == TOK_CARET_EQ || aop == TOK_LSHIFT_EQ || aop == TOK_RSHIFT_EQ) {
-            if (result == CT_FLOAT || result == CT_DOUBLE) {
-                emit_coerce_i32(result);
-                int tmp = alloc_local(WASM_I32);
-                emit_local_set(tmp); emit_coerce_i32(result); emit_local_get(tmp);
-                result = CT_INT;
-            }
-        }
-
-        /* Apply operator */
-        switch (aop) {
-        case TOK_PLUS_EQ:   emit_op(result == CT_DOUBLE ? OP_F64_ADD : result == CT_FLOAT ? OP_F32_ADD : (result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_ADD : OP_I32_ADD); break;
-        case TOK_MINUS_EQ:  emit_op(result == CT_DOUBLE ? OP_F64_SUB : result == CT_FLOAT ? OP_F32_SUB : (result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_SUB : OP_I32_SUB); break;
-        case TOK_STAR_EQ:   emit_op(result == CT_DOUBLE ? OP_F64_MUL : result == CT_FLOAT ? OP_F32_MUL : (result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_MUL : OP_I32_MUL); break;
-        case TOK_SLASH_EQ:  if (result == CT_DOUBLE) emit_op(OP_F64_DIV); else if (result == CT_FLOAT) emit_op(OP_F32_DIV); else if (result == CT_ULONG_LONG) emit_op(OP_I64_DIV_U); else if (result == CT_LONG_LONG) emit_op(OP_I64_DIV_S); else if (result == CT_UINT) emit_op(OP_I32_DIV_U); else emit_op(OP_I32_DIV_S); break;
-        case TOK_PERCENT_EQ: if (result == CT_DOUBLE) emit_call(IMP_FMOD); else if (result == CT_FLOAT) emit_call(IMP_FMODF); else if (result == CT_ULONG_LONG) emit_op(OP_I64_REM_U); else if (result == CT_LONG_LONG) emit_op(OP_I64_REM_S); else if (result == CT_UINT) emit_op(OP_I32_REM_U); else emit_op(OP_I32_REM_S); break;
-        case TOK_AMP_EQ:    emit_op((result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_AND : OP_I32_AND); break;
-        case TOK_PIPE_EQ:   emit_op((result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_OR : OP_I32_OR); break;
-        case TOK_CARET_EQ:  emit_op((result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_XOR : OP_I32_XOR); break;
-        case TOK_LSHIFT_EQ: emit_op((result == CT_LONG_LONG || result == CT_ULONG_LONG) ? OP_I64_SHL : OP_I32_SHL); break;
-        case TOK_RSHIFT_EQ: if (result == CT_ULONG_LONG) emit_op(OP_I64_SHR_U); else if (result == CT_LONG_LONG) emit_op(OP_I64_SHR_S); else if (result == CT_UINT) emit_op(OP_I32_SHR_U); else emit_op(OP_I32_SHR_S); break;
-        }
-
-        /* Coerce result to variable type */
-        if (result != var_type) emit_coerce(result, var_type);
-
-        /* Store result */
-        if (last_var_sym) {
-            if (last_var_sym->is_const) error_fmt("assignment to const variable '%s'", last_var_sym->name);
-            emit_sym_store_and_reload(last_var_sym);
-            expr_last_is_ptr = type_is_pointer(last_var_sym->type_info) || type_is_array(last_var_sym->type_info);
-            expr_last_elem_size = expr_last_is_ptr ? type_element_size(last_var_sym->type_info) : ctype_sizeof(var_type);
-            return var_type;
+    if (tail_is_const()) {
+        /* Known condition: compile only the side that is used, with the
+         * type both sides would have had. */
+        ConstVal v = slot_value(&fold_b, cond);
+        int truth = ctype_is_float(cond) ? (v.f != 0.0) : (v.i != 0);
+        CODE->len = fold_b.buf_start;
+        fold_reset();
+        CType then_t, else_t;
+        TypeInfo live_type;
+        if (truth) {
+            then_t = expr();
+            live_type = ex_type;
+            expect(TOK_COLON);
+            else_t = parse_discarded(-1);
         } else {
-            /* Complex lvalue */
-            emit_lvalue_store(var_type);
-            expr_last_is_ptr = 0;
-            return lvalue_type;
+            then_t = parse_discarded(0);
+            expect(TOK_COLON);
+            else_t = assignment_expr();
+            live_type = ex_type;
         }
-    }
-
-    /* Not an assignment — continue parsing from already-read lhs */
-    CType t = prec_expr_tail(lhs_type, 1);
-
-    /* Restore lvalue state after expression parse */
-    lvalue_addr_local = saved_lvalue_local;
-    last_var_sym = saved_last_var;
-    lvalue_type = saved_lvalue_type;
-
-    /* Ternary: expr ? expr : expr
-     * Compile both branches into temp buffers first to determine
-     * the common result type, then emit the if with correct block type. */
-    if (tok == TOK_QUESTION) {
-        next_token();
-        emit_coerce(t, CT_INT);
-
-        FuncCtx *ternary_f = &func_bufs[cur_func];
-
-        /* Compile then-branch into temp buffer */
-        int then_fixups_start = ternary_f->ncall_fixups;
-        Buf save_code = ternary_f->code;
-        Buf then_buf; buf_init(&then_buf);
-        ternary_f->code = then_buf;
-        CType then_t = expr();
-        then_buf = ternary_f->code;
-        ternary_f->code = save_code;
-        int then_fixups_end = ternary_f->ncall_fixups;
-
-        expect(TOK_COLON);
-
-        /* Compile else-branch into temp buffer */
-        int else_fixups_start = ternary_f->ncall_fixups;
-        save_code = ternary_f->code;
-        Buf else_buf; buf_init(&else_buf);
-        ternary_f->code = else_buf;
-        CType else_t = assignment_expr();
-        else_buf = ternary_f->code;
-        ternary_f->code = save_code;
-        int else_fixups_end = ternary_f->ncall_fixups;
-
-        /* Determine common result type */
+        if (then_t == CT_VOID || else_t == CT_VOID) {
+            if (then_t != else_t) error_at("ternary: one branch is void, the other is not");
+            return set_scalar(CT_VOID);
+        }
+        if (live_type.depth > 0 || then_t == CT_STRUCT || else_t == CT_STRUCT) {
+            ex_type = live_type;
+            return truth ? then_t : else_t;
+        }
         CType result = promote(then_t, else_t);
-        if (then_t == CT_VOID && else_t == CT_VOID) result = CT_VOID;
-        else if (then_t == CT_VOID || else_t == CT_VOID) {
-            error_at("ternary: one branch is void, the other is not");
-            result = CT_VOID;
-        }
-
-        /* Emit if with correct block type */
-        if (result == CT_DOUBLE) emit_if_f64();
-        else if (result == CT_FLOAT) emit_if_f32();
-        else if (result == CT_LONG_LONG || result == CT_ULONG_LONG) emit_if_i64();
-        else if (result == CT_VOID) emit_if_void();
-        else emit_if_i32();
-
-        /* Splice then-branch + coercion */
-        {
-            int splice_off = ternary_f->code.len;
-            buf_bytes(CODE, then_buf.data, then_buf.len);
-            for (int fx = then_fixups_start; fx < then_fixups_end; fx++)
-                ternary_f->call_fixups[fx] += splice_off;
-        }
-        buf_free(&then_buf);
-        emit_coerce(then_t, result);
-
-        /* Emit else + splice else-branch + coercion */
-        emit_else();
-        {
-            int splice_off = ternary_f->code.len;
-            buf_bytes(CODE, else_buf.data, else_buf.len);
-            for (int fx = else_fixups_start; fx < else_fixups_end; fx++)
-                ternary_f->call_fixups[fx] += splice_off;
-        }
-        buf_free(&else_buf);
-        emit_coerce(else_t, result);
-
-        emit_end();
-        return result;
+        cw_coerce(truth ? then_t : else_t, result);
+        return set_scalar(result);
     }
 
+    cw_emit_truthy(cond);
+    /* The block's result type is not known until both sides are compiled:
+     * emit a placeholder and patch it. */
+    emit_op(OP_IF);
+    int bt_pos = CODE->len;
+    emit_op(WASM_VOID);
+    block_depth++;
+    fold_reset();
+
+    CType then_t = expr();
+    TypeInfo then_type = ex_type;
+    int then_end = CODE->len;
+    int then_fx = func_bufs[cur_func].ncall_fixups;
+    expect(TOK_COLON);
+    emit_else();
+    fold_reset();
+    CType else_t = assignment_expr();
+
+    CType result;
+    int keep_type = 0;
+    if (then_t == CT_VOID && else_t == CT_VOID) {
+        result = CT_VOID;
+    } else if (then_t == CT_VOID || else_t == CT_VOID) {
+        error_at("ternary: one branch is void, the other is not");
+        result = CT_VOID;
+    } else if (then_t == CT_STRUCT || else_t == CT_STRUCT) {
+        if (then_t != else_t) error_at("ternary: one branch is a struct, the other is not");
+        result = CT_STRUCT;
+        keep_type = 1;
+    } else if (then_type.depth > 0 || ex_type.depth > 0) {
+        /* pointers: an i32 either way */
+        cw_coerce(else_t, CT_INT);
+        if (ctype_to_wasm(then_t) != WASM_I32) error_at("ternary: pointer and non-integer branches");
+        if (then_type.depth == 0) then_type = ex_type;
+        result = CT_INT;
+        keep_type = 1;
+    } else {
+        result = promote(then_t, else_t);
+        cw_coerce(else_t, result);
+        if (ctype_to_wasm(then_t) != ctype_to_wasm(result)) {
+            /* the then-side needs converting too: generate the conversion
+             * and move it in front of the `else` */
+            uint8_t conv[16];
+            int at = CODE->len;
+            emit_coerce(then_t, result);
+            int n = CODE->len - at;
+            if (n > 0 && n <= (int)sizeof(conv)) {
+                memcpy(conv, CODE->data + at, (size_t)n);
+                CODE->len = at;
+                code_insert(then_end, conv, n, then_fx);
+            }
+        }
+    }
+    CODE->data[bt_pos] = wasm_block_type(result);
+    emit_end();
+    fold_reset();
+    if (keep_type) { ex_type = then_type; return result; }
+    return set_scalar(result);
+}
+
+/* lvalue = expr */
+static CW_NOINLINE CType assign_simple(CType lhs_t) {
+    LValue L = lv;          /* the right side has lvalues of its own */
+    lv_clear();
+    next_token();           /* skip '=' */
+    if (!lv_writable(&L, "assignment")) {
+        if (L.kind == LV_NONE) cw_discard(lhs_t);
+        else if (L.kind == LV_ADDR) emit_drop();
+        CType rhs = assignment_expr();
+        return rvalue(rhs);
+    }
+    CType vt = type_value_ctype(L.type);
+    lv_store_prepare(&L);
+    CType rhs = assignment_expr();
+    /* C11 6.5.16.1: assigning an integer to a pointer requires an explicit
+     * cast; the sole exception is a null pointer constant (integer
+     * constant 0). */
+    if (L.sym && type_is_pointer(L.type) && ex_type.depth == 0 &&
+        (rhs == CT_INT || rhs == CT_UINT || rhs == CT_CHAR || rhs == CT_UCHAR ||
+         rhs == CT_LONG_LONG || rhs == CT_ULONG_LONG) &&
+        !cw_last_expr_is_const_zero()) {
+        error_fmt("incompatible integer to pointer conversion assigning to '%s' (use an explicit cast)",
+                  L.sym->name);
+    }
+    cw_coerce(rhs, vt);
+    fold_reset();
+    lv_store(&L, vt);
+    ex_type = L.type;
+    return vt;
+}
+
+/* lvalue OP= expr */
+static CW_NOINLINE CType assign_compound(CType lhs_t) {
+    static const uint8_t ops[] = {
+        /* in the order of the TOK_xxx_EQ tokens */
+        TOK_PLUS, TOK_MINUS, TOK_STAR, TOK_SLASH, TOK_PERCENT,
+        TOK_AMP, TOK_PIPE, TOK_CARET, TOK_LSHIFT, TOK_RSHIFT,
+    };
+    LValue L = lv;
+    lv_clear();
+    int op = ops[tok - TOK_PLUS_EQ];
+    next_token();
+    if (!lv_writable(&L, "compound assignment")) {
+        if (L.kind == LV_NONE) cw_discard(lhs_t);
+        else if (L.kind == LV_ADDR) emit_drop();
+        CType rhs = assignment_expr();
+        return rvalue(rhs);
+    }
+    CType vt = type_value_ctype(L.type);
+    lv_load_for_update(&L, vt);
+    fold_reset();
+    CType rhs = assignment_expr();
+    CType res = binop(op, vt, L.type, rhs, ex_type);
+    cw_coerce(res, vt);
+    fold_reset();
+    lv_store(&L, vt);
+    ex_type = L.type;
+    return vt;
+}
+
+/* An assignment-expression that is left pending if it is just an lvalue. */
+static CType assignment_lv(void) {
+    if (++expr_depth > CW_MAX_EXPR_DEPTH) depth_fatal();
+    CType t = unary_lv();
+    if (tok == TOK_ASSIGN) {
+        t = assign_simple(t);
+    } else if (tok >= TOK_PLUS_EQ && tok <= TOK_RSHIFT_EQ) {
+        t = assign_compound(t);
+    } else if (get_prec(tok) >= 1 || tok == TOK_QUESTION) {
+        t = rvalue(t);
+        t = prec_expr_tail(t, 1);
+        if (tok == TOK_QUESTION) t = ternary(t);
+    }
+    expr_depth--;
     return t;
 }
 
-/* Top-level expression with comma operator support */
-CType expr(void) {
-    CType t = assignment_expr();
-    while (accept(TOK_COMMA)) {
-        if (t != CT_VOID) emit_drop();
-        t = assignment_expr();
+CType assignment_expr(void) {
+    return rvalue(assignment_lv());
+}
+
+/* Expression with comma operator support, left pending if it is an lvalue. */
+static CType expr_lv(void) {
+    CType t = assignment_lv();
+    while (tok == TOK_COMMA) {
+        t = rvalue(t);
+        cw_discard(t);
+        next_token();
+        t = assignment_lv();
     }
     return t;
+}
+
+/* Top-level expression */
+CType expr(void) {
+    return rvalue(expr_lv());
 }

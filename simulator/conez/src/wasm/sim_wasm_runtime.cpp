@@ -230,15 +230,26 @@ void SimWasmRuntime::run(const std::string &wasmPath)
     IM3Function func_loop = nullptr;
     IM3Function func_start = nullptr;
 
-    m3_FindFunction(&func_setup, runtime, "setup");
-    m3_FindFunction(&func_loop, runtime, "loop");
-    m3_FindFunction(&func_start, runtime, "_start");
+    // Missing is normal; present but not compilable is an error to report
+    // (same as the firmware's wasm_wrapper.cpp).
+    bool entry_failed = false;
+    auto find_entry = [&](IM3Function *out, const char *name) {
+        M3Result r = m3_FindFunction(out, runtime, name);
+        if (r && r != m3Err_functionLookupFailed) {
+            emitOutput(std::string("wasm: cannot compile ") + name + "(): " + r + "\n");
+            entry_failed = true;
+        }
+    };
+    find_entry(&func_setup, "setup");
+    find_entry(&func_loop, "loop");
+    find_entry(&func_start, "_start");
 
-    if (!func_setup && !func_loop && !func_start)
-        m3_FindFunction(&func_start, runtime, "main");
+    if (!entry_failed && !func_setup && !func_loop && !func_start)
+        find_entry(&func_start, "main");
 
-    if (!func_setup && !func_loop && !func_start) {
-        emitOutput("wasm: no entry point (setup/loop/_start/main)\n");
+    if (entry_failed || (!func_setup && !func_loop && !func_start)) {
+        if (!entry_failed)
+            emitOutput("wasm: no entry point (setup/loop/_start/main)\n");
         m3_FreeRuntime(runtime);
         m3_FreeEnvironment(env);
         free(wasm_buf);

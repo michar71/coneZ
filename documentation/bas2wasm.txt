@@ -1230,8 +1230,8 @@ file. Both spellings QB 4.5 accepts are recognized:
 The metacommand must be the first thing in the comment; the filename
 is single-quoted; include files conventionally use the `.bi`
 ("BASIC Include") extension. The named file's contents are spliced
-into the source at that point (the same technique c2wasm uses for
-#include) — there is no separate compilation unit and no name
+into the source at that point — there is no separate compilation unit
+and no name
 mangling, so an included FUNCTION/CONST is referenced exactly as if
 it had been written inline.
 

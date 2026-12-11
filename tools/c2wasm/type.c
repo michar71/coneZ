@@ -17,6 +17,19 @@ int is_type_keyword(int t) {
 /* Forward decl for struct-decl body parsing (used inside parse_type_spec) */
 static int parse_struct_body(int sid);
 
+/* Copy the current identifier token as a struct tag / field name. Those
+ * are stored in 32-byte fields; a longer name is an error, not a silently
+ * shortened (and then possibly colliding) one. */
+static void copy_struct_name(char *dst, const char *what) {
+    int n = (int)strlen(tok_sval);
+    if (n > 31) {
+        error_fmt("%s name too long (%d characters, the limit is 31): %s", what, n, tok_sval);
+        n = 31;
+    }
+    memcpy(dst, tok_sval, n);
+    dst[n] = 0;
+}
+
 /* Parse a "struct Tag" or "struct Tag { body }" type reference.
  * Sets type_last_struct_id. Returns CT_STRUCT. */
 static CType parse_struct_spec(void) {
@@ -24,10 +37,7 @@ static CType parse_struct_spec(void) {
 
     char tag[32] = {0};
     if (tok == TOK_NAME) {
-        int n = (int)strlen(tok_sval);
-        if (n > (int)sizeof(tag) - 1) n = (int)sizeof(tag) - 1;
-        memcpy(tag, tok_sval, n);
-        tag[n] = 0;
+        copy_struct_name(tag, "struct tag");
         next_token();
     }
 
@@ -59,58 +69,71 @@ static CType parse_struct_spec(void) {
     return CT_STRUCT;
 }
 
-/* Parse the body of a struct: { type name; type name[N]; ... } */
+/* Parse the body of a struct: { type name; type *name, name[N]; ... } */
+static int struct_depth;    /* struct definitions being parsed, one inside another */
+
+void type_init(void) {
+    struct_depth = 0;
+}
+
 static int parse_struct_body(int sid) {
+    /* a struct defined inside a struct recurses through parse_type_spec */
+    if (++struct_depth > CW_MAX_STRUCT_NEST)
+        cw_fatal("%s:%d: error: struct definitions nested too deeply (limit %d)\n",
+                 src_file ? src_file : "<input>", line_num, CW_MAX_STRUCT_NEST);
+    if (cw_stack_tight(CW_STACK_RESERVE)) cw_stack_fatal();
     expect(TOK_LBRACE);
     while (tok != TOK_RBRACE && tok != TOK_EOF) {
-        /* Each field: type_spec declarator ; */
-        int saved_ptr = type_had_pointer;
-        int saved_sid = type_last_struct_id;
-        type_had_pointer = 0;
-        type_last_struct_id = -1;
+        /* Each member declaration: type-spec declarator {, declarator} ; */
+        int saved_static = cw_type_static;
         CType field_base = parse_type_spec();
-        int base_is_ptr = type_had_pointer;
-        int base_struct = type_last_struct_id;
-        type_had_pointer = saved_ptr;
-        (void)saved_sid;
+        TypeInfo base = type_from_spec(field_base);
+        cw_type_static = saved_static;
+        if (field_base == CT_STRUCT && type_last_struct_id < 0) {
+            synchronize(1, 1, 0);
+            continue;
+        }
 
         do {
-            int is_ptr = base_is_ptr;
-            while (tok == TOK_STAR) { is_ptr++; next_token(); }
+            /* The '*'s belong to one declarator: in `int *a, b;` only a is
+             * a pointer. */
+            int nptr = parse_ptr_stars(NULL);
 
-            if (tok != TOK_NAME) { error_at("expected field name"); synchronize(1, 1, 0); break; }
+            if (tok != TOK_NAME) { error_at("expected field name"); synchronize(1, 1, 0); goto next_member; }
             char fname[32];
-            int fnlen = (int)strlen(tok_sval);
-            if (fnlen > (int)sizeof(fname) - 1) fnlen = (int)sizeof(fname) - 1;
-            memcpy(fname, tok_sval, fnlen);
-            fname[fnlen] = 0;
+            copy_struct_name(fname, "struct field");
             next_token();
 
             int is_array = 0;
-            int array_size = 0;
+            int64_t array_size = 0;
             if (tok == TOK_LBRACKET) {
                 next_token();
-                if (tok == TOK_INT_LIT) { array_size = (int)tok_i64; next_token(); }
-                else { error_at("struct field array needs constant size"); array_size = 1; }
+                if (!cw_parse_const_int("array size", &array_size)) array_size = 1;
+                if (array_size <= 0 || array_size > CW_MAX_OBJECT) {
+                    error_at("array size must be positive and not too large");
+                    array_size = 1;
+                }
                 expect(TOK_RBRACKET);
                 is_array = 1;
+                if (tok == TOK_LBRACKET)
+                    error_at("multi-dimensional array fields are not supported");
             }
 
-            TypeInfo ft;
-            if (field_base == CT_STRUCT && base_struct >= 0) {
-                ft = type_base_struct(base_struct);
-            } else {
-                ft = type_base(field_base);
+            TypeInfo ft = base;
+            for (int pi = 0; pi < nptr; pi++) ft = type_pointer(ft);
+            if (is_array) ft = type_array(ft, (int)array_size);
+            if (ft.depth == 0 && ft.base == CT_VOID)
+                error_fmt("field '%s' has type void", fname);
+            if (sid >= 0) {
+                if (struct_find_field(sid, fname) >= 0)
+                    error_fmt("duplicate field '%s'", fname);
+                struct_add_field(sid, fname, ft);
             }
-            for (int pi = 0; pi < is_ptr; pi++) {
-                ft = type_pointer(ft);
-            }
-            if (is_array) {
-                ft = type_array(ft, array_size);
-            }
-            if (sid >= 0) struct_add_field(sid, fname, ft);
         } while (accept(TOK_COMMA));
         expect(TOK_SEMI);
+        continue;
+    next_member:
+        if (tok == TOK_SEMI) next_token();
     }
     expect(TOK_RBRACE);
     if (sid >= 0) {
@@ -119,9 +142,14 @@ static int parse_struct_body(int sid) {
         st->size = (st->size + 3) & ~3;
         st->complete = 1;
     }
+    struct_depth--;
     return sid;
 }
 
+/* Parse declaration specifiers: storage class, qualifiers and the base
+ * type. Pointer '*'s are NOT consumed: they belong to each declarator
+ * (parse_ptr_stars). Reports through type_had_const, type_had_unsigned,
+ * cw_type_static and type_last_struct_id. */
 CType parse_type_spec(void) {
     int is_static = 0;
     int is_const = 0;
@@ -139,8 +167,7 @@ CType parse_type_spec(void) {
         if (tok == TOK_UNSIGNED) { is_unsigned = 1; next_token(); continue; }
         if (tok == TOK_LONG) { long_count++; next_token(); continue; }
         if (tok == TOK_SHORT) {
-            fprintf(stderr, "%s:%d: warning: 'short' treated as int\n",
-                    src_file ? src_file : "<input>", line_num);
+            warn_fmt("'short' treated as int");
             next_token(); continue;
         }
         if (tok == TOK_SIGNED) { next_token(); continue; }
@@ -163,19 +190,16 @@ CType parse_type_spec(void) {
     /* Consume trailing qualifiers after base type (e.g. "int const") */
     for (;;) {
         if (tok == TOK_CONST)  { is_const = 1; next_token(); continue; }
+        if (tok == TOK_STATIC) { is_static = 1; next_token(); continue; }
         if (tok == TOK_LONG)   { long_count++; next_token(); continue; }
         break;
     }
-
-    (void)is_static;
-    (void)is_const;
 
     /* 'long long' / 'long long int' → CT_LONG_LONG (i64) */
     if (long_count >= 2 && (base == CT_INT || !has_base)) {
         base = CT_LONG_LONG;
     } else if (long_count == 1 && !has_base) {
-        fprintf(stderr, "%s:%d: warning: 'long' treated as int (32-bit on WASM)\n",
-                src_file ? src_file : "<input>", line_num);
+        warn_fmt("'long' treated as int (32-bit on WASM)");
         base = CT_INT;
     } else if (!has_base && is_unsigned) {
         base = CT_INT;
@@ -188,14 +212,47 @@ CType parse_type_spec(void) {
         else if (base == CT_LONG_LONG) base = CT_ULONG_LONG;
     }
 
-    /* Skip pointer star — we treat pointers as i32 */
-    int saw_pointer = 0;
-    while (tok == TOK_STAR) { next_token(); saw_pointer = 1; }
-
     /* Store for callers' benefit */
-    type_had_pointer = saw_pointer;
     type_had_const = is_const;
     type_had_unsigned = is_unsigned;
+    cw_type_static = is_static;
 
     return base;
+}
+
+/* The TypeInfo of the base type parse_type_spec() just returned. */
+TypeInfo type_from_spec(CType base) {
+    if (base == CT_STRUCT) {
+        if (type_last_struct_id < 0) return type_base(CT_INT);   /* error already reported */
+        return type_base_struct(type_last_struct_id);
+    }
+    return type_base(base);
+}
+
+/* Consume the '*'s of a declarator, with the qualifiers that may follow
+ * each one (`char * const p`). Returns how many. *last_const (if not NULL)
+ * is set to 1 when the outermost pointer itself is const -- only then is
+ * the declared variable const -- and is left alone if there is no '*'. */
+int parse_ptr_stars(int *last_const) {
+    int n = 0;
+    while (tok == TOK_CONST) next_token();     /* `int const *p` handled by the spec; tolerate strays */
+    while (tok == TOK_STAR) {
+        next_token();
+        n++;
+        int c = 0;
+        while (tok == TOK_CONST) { c = 1; next_token(); }
+        if (last_const) *last_const = c;
+    }
+    return n;
+}
+
+/* A type name as it appears in a cast or sizeof: specifiers plus '*'s. */
+TypeInfo parse_type_name(void) {
+    int saved_static = cw_type_static;
+    CType base = parse_type_spec();
+    TypeInfo t = type_from_spec(base);
+    cw_type_static = saved_static;
+    int n = parse_ptr_stars(NULL);
+    for (int i = 0; i < n; i++) t = type_pointer(t);
+    return t;
 }

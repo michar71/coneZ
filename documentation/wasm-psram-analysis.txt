@@ -89,31 +89,46 @@ Summary table (all at 80 MHz SPI):
 c2wasm Memory Layout
 ---------------------
 
-c2wasm places all data in a single WASM data segment starting at offset 0.
-Allocations happen sequentially via add_data_zeros():
+(Updated 2026-12-10 for the layout introduced by known-bugs #188; the
+benchmark figures above were taken with the earlier layout, in which the
+data segment started at offset 0 and local arrays were part of it. The
+arrays of bench.c moved by 8 bytes, which does not change which side of
+the DRAM window they are on.)
 
-  1. Global arrays (file-scope static/extern) — in declaration order
-  2. Local arrays (function-scope) — as functions are compiled
-  3. String literals — appended by add_string() at point of use
+c2wasm places its data in a single WASM data segment starting at offset 8
+(the first 8 bytes are reserved so that no object has address 0), in order
+of appearance:
 
-Global scalars (int, float, etc.) are stored as WASM globals, not in the
-data section. Only arrays and string data live in linear memory.
+  - Global arrays and structs, and global scalars whose address is taken
+  - Static locals
+  - String literals — appended at point of use
 
-Example: bench.c data layout (after unsigned char fix):
+After the data segment come the frames: one fixed block per function for
+its local arrays, structs and address-taken locals (per activation, from a
+small stack, for recursive functions). They are not part of the data
+segment — nothing is initialized there at load time — but they sit directly
+above it, so they are in the DRAM window too unless the globals fill it.
+
+Scalars are not in linear memory at all: a local is a WASM local, and a
+global scalar whose address is never taken is a WASM global. Reading or
+writing them never touches PSRAM.
+
+Example: bench.c layout:
 
   Offset  Size   Contents
   ------  -----  --------
-  0       1024   sieve[1024]    (unsigned char, Global 2 = 0)
-  1024    1024   membuf[1024]   (unsigned char, Global 3 = 1024)
-  2048    240    string literals ("=== ConeZ WASM Benchmark ===\n\n", ...)
-  2288    ---    heap_ptr (Global 0 = 2288)
+  0       8      reserved
+  8       1024   sieve[1024]    (unsigned char)
+  1032    1024   membuf[1024]   (unsigned char)
+  2056    240    string literals ("=== ConeZ WASM Benchmark ===\n\n", ...)
+  2296    ---    _heap_ptr (Global 0 = 2296; bench.c has no frames)
 
-Array globals are pointer-like: the WASM global holds the base address
-(offset into linear memory), and array element access emits:
-  global.get $idx → i32.const <elem_offset> → i32.add → i32.load8_u
+An array's address is a constant in the code; element access emits:
+  i32.const <base> → <index> → i32.add → i32.load8_u
 
-The heap starts at heap_ptr = (data_len + 3) & ~3, growing upward.
-malloc()/calloc()/realloc()/free() are host-imported and manage this space.
+The heap starts at _heap_ptr, after the data and the frames, growing
+upward. malloc()/calloc()/realloc()/free() are host-imported and manage
+this space. See "Memory Layout" in documentation/c2wasm.txt.
 
 Bug found 2026-02-21: parse_type_spec() mapped `unsigned char` → CT_UINT
 (4 bytes) instead of the correct CT_UCHAR (1 byte). This caused unsigned
@@ -320,8 +335,9 @@ Hybrid Approach (implemented)
 
 The DRAM window (d_m3PsramDramWindow) implements this: the first
 4KB of linear memory lives in DRAM, the rest in PSRAM via the page
-cache. Since c2wasm places arrays at the start of the data section,
-hot data naturally falls in the DRAM window for typical programs.
+cache. Since c2wasm places global arrays at the start of the data
+section and the functions' local arrays directly after it, hot data
+naturally falls in the DRAM window for typical programs.
 
 See "DRAM Window Architecture" section above for details.
 

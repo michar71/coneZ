@@ -57,11 +57,13 @@ Include convention:
                              compiler-internal no-op (those types are
                              built in). No file is read.
   #include "user_header.h" — a real file: its contents are loaded from
-                             disk and spliced into the source (resolved
+                             disk and compiled in place (resolved
                              relative to the including file's directory).
+                             Includes may nest 8 deep; a header that
+                             includes itself without a guard is an error.
 
 Angle brackets are reserved for compiler-internal headers; double quotes
-always mean "open and splice a real file". `#include "conez_api.h"`
+always mean "open and compile a real file". `#include "conez_api.h"`
 (quoted) is therefore now an error unless an actual file by that name
 exists next to the source.
 
@@ -98,25 +100,33 @@ Types:
   short         accepted as qualifier, treated as int (with warning)
   signed        accepted as qualifier, silently ignored (default is signed)
   _Bool / bool  treated as int (i32)
-  const         accepted; const int globals (including negative and char
-                literals) become compile-time constants; const float/double
-                become read-only globals with init values; const locals
-                are enforced — assignment, ++, -- on const variables is an error
-                Both 'const int' and 'int const' orderings are accepted.
-  static        accepted on globals and functions
+  const         enforced: assignment, ++ and -- on a const variable are
+                errors. A const with a constant initializer (global or
+                local) is used as its value, with its declared type, so
+                `const unsigned int BIG = 0x80000000;` is unsigned and a
+                64-bit const keeps 64 bits. An integer const can be an
+                array size or a case label. Both 'const int' and
+                'int const' orderings are accepted.
+  static        on globals and functions: accepted. On a local variable:
+                a static local — one object for the whole run, set once
+                from a constant initializer, visible only in its block.
 
-  Pointers (int *, char *, const char *, void *) are represented as i32.
-  Address-of (&), dereference (*), and basic pointer arithmetic are supported
-  for expression codegen (see Expressions and Limitations below).
+  Pointers are 32-bit addresses (i32). Every pointer carries its full
+  type, up to four levels of pointer and array together (char **argv,
+  int *table[4], struct node *next), and address-of, dereference,
+  subscripting, arithmetic and comparison follow that type. In a
+  declaration the '*' belongs to one name: `int *a, b;` declares one
+  pointer and one int.
 
-  Structs are supported with a tag-based type registry. A struct-by-value
-  local/global allocates sizeof(struct) bytes in the data section; the
-  symbol holds an i32 base pointer. Members are accessed via '.' (struct
-  lvalue) or '->' (pointer-to-struct); both compute the field address as
-  base + offset and load/store using the field's scalar opcode. Arrays of
-  structs, struct fields that are arrays, and nested structs all work,
-  provided every struct used as a field is complete at the point of use.
-  sizeof(struct T) reports the laid-out size. See "Structs" below.
+  Structs are supported with a tag-based type registry. A struct variable
+  occupies sizeof(struct) bytes of linear memory: a global in the data
+  section, a local in its function's frame. Members are accessed via '.'
+  (struct lvalue) or '->' (pointer-to-struct); both compute the field
+  address as base + offset and load/store using the field's scalar
+  opcode. Arrays of structs, struct fields that are arrays, and nested
+  structs all work, provided every struct used as a field is complete at
+  the point of use. sizeof(struct T) reports the laid-out size. See
+  "Structs" below.
 
   Type/WASM mapping summary:
     C type              WASM    sizeof
@@ -130,6 +140,8 @@ Types:
     long long           i64     8
     unsigned long long  i64     8     (unsigned opcodes for / % < > <= >= >>)
     T * (pointer)       i32     4
+
+  The result of sizeof is an unsigned int, as in C (size_t).
 
   Unsigned promotion rules follow the C standard:
   - unsigned int + int → unsigned int
@@ -168,14 +180,26 @@ Declarations:
       int dm[2][3] = {[1] = {[2] = 9}};
       char s[] = "cone";
 
+      struct P p = {1, 2};                    // struct, in field order
+      struct P q = {.y = 2};                  // ... or by field name
+      struct P pts[2] = {{1, 2}, {.x = 3}};   // array of structs
+      struct S s = {"ab", {1, 2}};            // char-array and array fields
+
     Not supported:
-      int a[3] = {f(), 2, 3};                 // non-constant global initializer expr
+      int g[3] = {f(), 2, 3};                 // non-constant initializer at file scope
       int a[4] = {[1 + x] = 7};               // non-constant designator index
-      struct P p = {.x = 1};                  // struct initializer lists unsupported
+
+  Elements and fields that are not listed are zero. A local array or
+  struct with an initializer is cleared and set each time its declaration
+  is reached. Inner braces may be left out (int m[2][2] = {1, 2, 3, 4};).
 
   Global vs local initializer rule:
-    - Global initializers must be constant expressions.
-    - Local initializers may use runtime expressions.
+    - Initializers of globals and of static locals must be constant
+      expressions.
+    - Initializers of other locals may use runtime expressions.
+
+  Declaring the same name twice in one scope is an error. At file scope
+  `int x;` followed later by `int x = 5;` is one variable, as in C.
 
   Comma-separated declarations (including pointer types):
     int x = 42, y = 0;
@@ -184,6 +208,12 @@ Declarations:
   Function definitions with parameters and return types:
     static void helper(int channel, int brightness) { ... }
     static int clamp(int val, int lo, int hi) { ... }
+    char *name_of(int i) { ... }              // pointer return type
+    int total(int a[], int n) { ... }         // array parameter: a pointer
+    int corner(int m[2][3]) { ... }           // ... to rows of 3 ints
+
+  At most 8 parameters. A function is recursive when it can reach itself
+  through calls; see "Memory Layout" for what that costs.
 
   Unnamed function parameters (counted but not referenceable):
     void callback(int, int, int code) { print_i32(code); }
@@ -208,7 +238,12 @@ Control Flow:
   For-loop init declarations are supported: for (int i = 0; ...).
   Switch/case supports C-standard fall-through — cases without break
   fall through to the next case body. The default label can appear
-  anywhere in the switch body (not just last).
+  anywhere in the switch body (not just last). The switch value may be
+  64-bit. A case label must be an integer constant expression (literals,
+  macros, const integers, sizeof) and must stand directly in the switch
+  body, not inside a nested block. The body is a scope of its own;
+  statements before the first label are never executed (warning).
+  `continue` in a do-while goes to the loop condition.
 
 Expressions (full C operator precedence):
   Arithmetic:    +  -  *  /  %
@@ -223,19 +258,33 @@ Expressions (full C operator precedence):
   sizeof:        sizeof(int)  sizeof(float)  sizeof(double)  sizeof(void)
                  sizeof(void*)  sizeof(int*)  etc.
                  sizeof(expr) — returns type size without evaluating expr
+                 (the size of the whole array, struct or string literal)
                  sizeof(void) returns 1 (GCC extension)
+                 The result is unsigned.
 
   Pointer-related expression support:
-    &var          Address-of for local scalars/arrays and array lvalues
-    &arr[i]       Address-of subscripted lvalues (including local arrays)
-    &x            Address-of local scalar (via compiler-managed spill slot)
-    *ptr          Dereference load/store path
+    &x            Address of a variable. A scalar whose address is taken
+                  anywhere in its file is kept in linear memory from its
+                  declaration on (see "Address-of" under Limitations)
+    &arr[i]  &s.f  &p->f  &p[i]  &*p
+                  Address of an element, field or pointee
+    *ptr          Dereference: reads and writes the pointee's type
+    *(p + n)  *p++  *++p
+                  Dereference of a computed pointer
     arr[i]        Subscript read/write path
     arr[i][j]     Chained subscript read/write for multidimensional arrays
     ptr + n       Pointer advance by n * element_size
     n + ptr       Commutative pointer advance
     ptr - n       Pointer retreat by n * element_size
+    ptr += n, ptr -= n, ++ptr, ptr--
+                  The same, in place
     ptr1 - ptr2   Element-distance difference (scaled subtraction)
+    p == q  p != q  p < q  p <= q  p > q  p >= q
+                  Pointer comparison
+    (char *)p     A cast changes what the pointer points to
+    if (p)  !p  p && q
+                  A pointer as a truth value (NULL is 0; no object has
+                  address 0)
 
   Operator precedence follows the C standard (15 levels).
   Mixed int/float expressions promote to float automatically.
@@ -243,9 +292,15 @@ Expressions (full C operator precedence):
   Bitwise operators coerce operands to int.
   Compound bitwise assignments (&= |= ^= <<= >>=) coerce float/double
   operands to int before the operation.
-  Float %= uses fmodf import (not integer remainder).
-  Double %= uses fmod import (not integer remainder).
-  Double % uses fmod import directly.
+  % and %= need integer operands; on float or double they are an error
+  (call fmodf() / fmod()).
+  A shift has the type of its left operand. The result of a comparison,
+  of !, && and || is an int. if / while / for / ?: / ! / && / || compare
+  their operand with zero in its own type (0.5 is true).
+  Assignment yields the stored value, so a = b[i] = *p = v stores to all.
+  ++ and -- on char and unsigned char wrap at 8 bits.
+  Using the value of a void function, a struct where a number is needed,
+  or a function name as a value is an error.
 
 Literals:
   Integer:       42, 0xFF, 0x1A, 0755, -1
@@ -274,8 +329,8 @@ Literals:
 Preprocessor:
   #include <conez_api.h>      Register all ConeZ API imports
   #include <stdint.h>         Silently ignored (any <...> header)
-  #include "user_header.h"    Load + splice a real file from disk
-  #define NAME value          Simple text macros (no function-like macros)
+  #include "user_header.h"    Load + compile a real file from disk
+  #define NAME value          Object-like macros (no function-like macros)
   #define LONG value \        Backslash line continuation in #define
           continuation
   #undef NAME                 Remove a previously defined macro
@@ -285,6 +340,14 @@ Preprocessor:
   #elif                       Else-if chains: #if A / #elif B / #else / #endif
   #error message              Abort compilation with error message
   #warning message            Emit warning and continue compilation
+
+  A macro body may be any length. A macro is not expanded again inside
+  its own expansion (the C rule), so `#define x (x + 1)` means "the
+  variable x, plus 1" and two macros that name each other stop after one
+  round. A comment after a directive (`#define N 100  // count`,
+  `#if 1 /* note */`) is not part of it. #define inside a function body
+  is allowed; the macro stays defined until #undef or the end of the
+  file.
 
   Common predefined macros:
   __LINE__, __FILE__, __DATE__, __TIME__, __COUNTER__,
@@ -309,7 +372,9 @@ Preprocessor:
   The #if evaluator uses 64-bit integer arithmetic internally with
   signed/unsigned-aware comparisons and division/modulo behavior.
   Object-like macro values used in #if may be literals, identifiers,
-  or simple constant expressions; recursive macro cycles are bounded.
+  or constant expressions; a macro that leads back to itself counts as an
+  undefined identifier (0), as in C. Nesting of parentheses and operators
+  is limited (see "Limits").
   Signed macro values (e.g. #define NEG -1) are handled correctly.
   Macros that start with a literal but include operators (e.g. 1ULL<<63)
   are evaluated as full expressions in #if.
@@ -439,23 +504,30 @@ NOT Supported
 The following C features are NOT in scope:
 
   - union, enum, typedef
-  - struct initializer lists (= { ... }), anonymous structs, bitfields
-  - Passing structs by value to/from functions
-  - Full C array semantics (see limitations below; basic arrays work)
-  - Full pointer semantics (see limitations below; basic pointer ops work)
+  - Anonymous structs, bitfields
+  - Passing structs by value to/from functions; struct assignment (a = b)
+  - Pointers to arrays and to functions (int (*p)[3], void (*f)(void))
+  - Function-like macros (#define SQ(x) ...)
   - goto, labels
-  - Function pointers
   - Variadic functions (except printf builtin)
   - String operations at runtime (strlen, strcmp, etc.)
+  - Variable-length arrays; more than four levels of pointer/array
 
 c2wasm DOES support:
   - struct declarations with '.' and '->' member access (see "Structs")
-  - #include "user_header.h" — real file, spliced in, resolved relative
+  - #include "user_header.h" — real file, compiled in place, resolved relative
     to the source file; <conez_api.h> and other <...> headers are
     compiler-internal intercepts (no file read)
   - malloc / free / calloc / realloc via ConeZ API imports
 
 For programs requiring the features above, use clang --target=wasm32 instead.
+
+Known defects: a code review in December 2026 found many places where
+c2wasm accepted a program and compiled it wrongly, or crashed on bad
+input. The 54 critical and high findings are fixed (known-bugs #187 to
+#195); the medium and low ones are listed with reproductions and their
+status (OPEN / FIXED) in documentation/c2wasm-review.txt. Check that
+list when a program behaves differently from what C says it should.
 
 Current Array/Pointer Limitations
 ---------------------------------
@@ -465,9 +537,10 @@ Current Array/Pointer Limitations
     multidimensional nested braces in row-major order. Designated initializers
     like [i] = value are supported. Negated macros (-MACRO) work in initializers.
     Out-of-bounds initializer indices are detected and reported as errors.
+    Local initializers may also contain runtime expressions.
 
   - char[] / char[N] string-literal initialization. Inferred-size arrays are
-    currently limited to char[] with string literal initializers.
+    limited to char[] with string literal initializers.
 
   - Array element assignment (arr[i] = x) and read (x = arr[i]), including
     multidimensional chained subscripts (arr[i][j]).
@@ -476,27 +549,64 @@ Current Array/Pointer Limitations
     &= / |= / ^= / <<= / >>= all work, including mixed-type coercion and
     correct signed/unsigned opcode selection.
 
-  - Pointer dereference assignment (*p = x) and read (x = *p).
+  - Pointer dereference assignment (*p = x) and read (x = *p), through any
+    pointer expression (*(p + n), *p++, *(char *)q).
 
   - Compound assignment through pointer dereference (*p += x, etc.).
 
-  - Pointer increment/decrement (++p, p++, --p, p--) correctly scales by
-    the element size (sizeof(*p)), not by 1.
-
-  - Taking address of local scalar variables via compiler-managed
-    linear-memory spill slots. Practical for single-threaded scripts,
-    but does not model a full C stack-frame address model.
+  - Pointer increment/decrement (++p, p++, --p, p--) and p += n / p -= n
+    scale by the element size (sizeof(*p)), not by 1.
 
   - Pointer arithmetic: ptr + n, n + ptr, ptr - n, ptr1 - ptr2 (all scaled
-    by element size).
+    by element size), and pointer comparison.
+
+  - Pointers to pointers, arrays of pointers, pointers as globals,
+    parameters, struct fields and return values.
+
+  - Array parameters (int a[], int m[2][3]): the argument is passed as a
+    pointer to the first element, as in C.
+
+  - Address-of for every kind of variable, array element and struct
+    field; see "Address-of" below.
+
+  - Local arrays and structs belong to the function call: a recursive
+    function gets a fresh copy per activation (see "Memory Layout").
 
   Not supported:
-  - Non-constant global initializer expressions (e.g. int a[3] = {f(), 2, 3})
-  - Taking address of non-array global WASM globals (those values are not
-    linear-memory lvalues)
-  - Full C pointer type system with complete alias/qualifier rules
-  - Pointer comparison (<, >, ==, etc.)
-  - Array parameters (arrays cannot be passed to/from functions by pointer)
+  - Non-constant initializer expressions at file scope and for static
+    locals (e.g. int g[3] = {f(), 2, 3}; outside a function)
+  - Pointers to arrays and to functions: int (*p)[3], void (*f)(void)
+  - More than four levels of pointer and array together
+    ("type nesting too deep")
+  - idx[arr] (the subscripted operand must be the pointer or array)
+  - Assigning an integer expression other than 0 to a pointer variable
+    without a cast; malloc/calloc/realloc return void * and need none
+  - Qualifier checking beyond const on the variable itself
+
+  Sizes: one array dimension, and a whole array, struct or frame, may be
+  at most 24576 bytes; an array size must be a constant from 1 up.
+
+  Address-of
+  ----------
+  A scalar normally lives in a WASM local (a local variable or parameter)
+  or a WASM global (a file-scope variable): no memory access at all. A
+  variable whose address is taken has to be in linear memory instead, and
+  the compiler must know that when the variable is declared. So before
+  compiling a file it scans the text for `&name`, and every scalar with
+  such a name is given memory from its declaration on: a local in its
+  function's frame, a global in the data section. (Arrays and structs are
+  always in memory.) The scan goes by name only, so another variable of
+  the same name elsewhere in the file is also kept in memory; that is
+  slower, not wrong.
+
+  Two forms escape the scan and are reported as errors:
+    - the variable named through a macro:  #define V counter  ...  &V
+      (write &counter)
+    - `&x` in a file that is #included after x was declared
+      (move the #include above the declaration)
+  The message is "cannot take the address of 'x' here: write '&x'
+  directly (not through a macro), in the file that declares it or one
+  included before".
 
 
 Structs
@@ -534,28 +644,36 @@ boundary. The compiler emits plain scalar i32/i64/f32/f64 loads and
 stores against base + field_offset — there is no hidden struct copy
 path.
 
-Struct-by-value locals/globals are allocated as a fixed-size block in
-the data section at declaration time; the symbol's value is the i32 base
-pointer. Reading a struct-valued symbol pushes that base pointer onto
-the WASM stack (analogous to how reading an array decays to a pointer),
-which means passing &s to a host function that expects an i32 address
-(file_stat, dir_read) does what the user expects. sizeof(struct T) and
+A struct variable is a fixed-size block of linear memory: a global in
+the data section, a local in its function's frame (one per activation
+of a recursive function). Using a struct where an address is expected
+gives its address (analogous to how an array decays to a pointer), so
+passing &s to a host function that expects an i32 address (file_stat,
+dir_read) does what the user expects. sizeof(struct T) and
 sizeof(struct_variable) both return the layout table's total size.
 
-Limitations:
+Initializer lists work for structs and arrays of structs, in field order
+or with .field designators; fields that are not listed are zero:
 
-  - No initializer lists. Write the fields one at a time:
-        struct file_stat_t st;
-        st.size = 0;                       // instead of `= { .size = 0, ... }`
+    struct file_stat_t st = { .size = 0, .type = 1 };
+    struct box boxes[2] = { {1, 2}, {3, 4} };
+
+Limitations:
 
   - No pass- or return-by-value. Pointer-to-struct parameters are the
     only way to cross function boundaries. The compiler errors on
     struct-by-value parameters ("must be passed by pointer") and
     struct return types ("return a pointer instead").
 
-  - No struct-to-struct assignment (b = a). Copy fields individually.
+  - No struct-to-struct assignment (b = a, *q = *p). Copy fields
+    individually. It is an error, never a partial copy.
 
   - No anonymous structs, no unions, no bitfields, no typedef.
+
+  - A struct tag and a field name may be 31 characters. The firmware
+    build holds 8 struct types of 8 fields each, the standalone build 64
+    of 32. A struct definition inside a struct definition may nest 4
+    deep.
 
   - Forward-declared (incomplete) structs can only be used as pointer
     targets, not as field types or by-value locals, until the body has
@@ -578,8 +696,17 @@ Limitations:
 Memory Layout
 -------------
 
-  0x0000 - data_len      Data section (global arrays → local arrays → string literals)
-  data_len - heap_start  Padding (4-byte aligned)
+  0x0000 - 0x0007        Reserved: no object has address 0, so a pointer
+                         to the first global is not NULL
+  0x0008 - data_end      Data section, in order of appearance: global
+                         arrays and structs, global scalars whose address
+                         is taken, static locals, string literals
+  data_end - frames_end  Frames of the functions that are not recursive:
+                         one fixed block each, for the function's local
+                         arrays, structs and address-taken locals
+  frames_end - heap_start
+                         Frame stack. Present only when a recursive
+                         function has a frame (see below)
   heap_start - 0x8000    Low heap (user malloc/calloc, grows upward from _heap_ptr)
   0x8000 - 0xEFFF        String pool (host-managed, for runtime string ops)
   0xF000 - 0xF0FF        Printf argument buffer (256 bytes)
@@ -587,16 +714,50 @@ Memory Layout
   WASM globals:
     global[0]   _heap_ptr    Low heap pointer (initialized to heap_start, exported)
     global[1]   __line       Current source line (exported)
-    global[2+]  User globals (static int, static float, etc.)
+    global[2+]  The program's file-scope scalars whose address is not
+                taken, in order of declaration, with their initial values
+    last        Frame stack pointer, when there is a frame stack
 
-Static arrays (global and local) are compiled directly into the data
-section starting at offset 0. This naturally places hot data in the
-DRAM window (first 4KB) on PSRAM-backed systems. Dynamic allocations
-via malloc()/calloc() use the low heap starting at _heap_ptr, falling
-back to the string pool at 0x8000 if the low heap is full.
+Everything below heap_start is fixed when the program is compiled and
+must end below 0x7000 (28672), or the compile fails with "globals and
+local arrays need N bytes of memory, the limit is 28672". The data
+section alone is limited by the compiler's data buffer: 4088 bytes in
+the firmware build, 16376 standalone ("global data is full"). Frames do
+not count against that buffer.
 
-Scalar variables (int, float, etc.) are WASM globals, not in linear
-memory — they generate zero memory traffic.
+Where a variable lives:
+
+  file-scope scalar                         WASM global
+  file-scope scalar with & somewhere        data section
+  file-scope array or struct                data section
+  static local (any type)                   data section
+  local scalar, parameter                   WASM local
+  local scalar or parameter with &          the function's frame
+  local array or struct                     the function's frame
+  string literal                            data section
+
+Scalars in WASM locals and globals generate no memory traffic, which is
+what matters on a PSRAM board. Data and frames start at the bottom of
+memory, so the hot data sits in the DRAM window (first 4KB) on
+PSRAM-backed systems. Dynamic allocations via malloc()/calloc() use the
+low heap starting at _heap_ptr, falling back to the string pool at
+0x8000 if the low heap is full.
+
+Frames and recursion: a function that cannot be active twice at the same
+time gets its frame at a fixed address. Its frame pointer is a constant
+and entering or leaving the function costs nothing. A function that can
+reach itself through calls (directly, or f calls g calls f) needs a
+frame per activation; those come from the frame stack. The stack holds
+64 activations of the recursive functions' frames taken together, but
+at least 1 KB and at most 4 KB, and always at least two activations. A
+call that does not fit stops the script with a trap ("unreachable
+executed") instead of overwriting other data. A recursive function whose
+locals are all plain scalars has no frame and does not use the frame
+stack at all; its depth is limited only by the WASM runtime's own stack.
+
+A local array or struct without an initializer starts with whatever its
+frame held before (as in C). With an initializer it is cleared and set
+each time the declaration is reached.
 
 
 Compiler Architecture
@@ -605,31 +766,57 @@ Compiler Architecture
 Source files in tools/c2wasm/:
 
   c2wasm.h      Shared header: WASM opcodes, C type system, symbol table,
-                emit helpers, token definitions
-  main.c        Driver: global state, argument parsing, top-level compile
+                emit helpers, token definitions, limits
+  main.c        Driver: global state, symbol table, data section, frames,
+                diagnostics, argument parsing, top-level compile
   lexer.c       C tokenizer: identifiers, keywords, literals, operators,
-                comments, macro expansion
-  preproc.c     Preprocessor: #include special-case, #define/#undef (with
-                line continuation), #ifdef/#ifndef/#elif/#else/#endif,
+                comments. Reads from a stack of inputs (the file, each
+                #include, each macro being expanded). Also the pre-scan
+                for `&name`
+  preproc.c     Preprocessor: #include, #define/#undef (with line
+                continuation), #ifdef/#ifndef/#elif/#else/#endif,
                 #error/#warning, full #if constant expression evaluator,
                 API registration
-  type.c        Type parsing (void/int/float/double/char/long long/unsigned int/
-                unsigned long long/uint8_t..uint64_t/size_t/short/signed/
-                _Bool/bool/static/const) and pointer star consumption
-  expr.c        Precedence-climbing expression parser (15 levels),
-                short-circuit &&/||, casts, ternary, comma, printf/print builtins
-  stmt.c        Statement parser: functions, if/else, for, while, do/while,
-                switch/case (with constant expression evaluator for case
-                labels), break/continue/return, local/global declarations
-  assemble.c    WASM binary assembly: type/import/function/memory/global/
-                export/code/data sections, import index remapping
+  type.c        Type parsing (specifiers, struct definitions, one
+                declarator's '*'s)
+  type_ops.c    Type construction and queries (pointer, array, decay,
+                sizeof, alignment), struct layout table
+  expr.c        Precedence-climbing expression parser (15 levels), lvalues,
+                typed constant folding, short-circuit &&/||, casts, ternary,
+                comma, sizeof, printf/print builtins
+  stmt.c        Statement parser (one small function per statement kind),
+                declarations and initializers, function definitions
+  assemble.c    Frame layout and the recursion check, then WASM binary
+                assembly: type/import/function/memory/global/export/code/
+                data sections, import index remapping
   buf.c         Byte buffer primitives (from bas2wasm, with f64/i64 additions)
   imports.c     ConeZ API import definition table (from bas2wasm)
 
 The compiler makes a single pass over the source, emitting WASM bytecode
-directly into per-function buffers. Import call targets are recorded as
-fixups and remapped during assembly to account for import compaction
-(only used imports are included in the output).
+directly into per-function buffers. Before that pass each file is
+scanned once for `&name` (see "Address-of"). Import call targets are
+recorded as fixups and remapped during assembly to account for import
+compaction (only used imports are included in the output).
+
+Things worth knowing before changing it:
+
+  - Macros are not spliced into the source text. Expanding one pushes its
+    body on the lexer's input stack and marks the macro active; an active
+    macro is not expanded again.
+  - The expression parser keeps a "pending lvalue": an operand that names
+    an object is not loaded until something needs its value, so &x, x = ...,
+    x++ and sizeof x can still see the object.
+  - sizeof operands, constant expressions (array sizes, case labels,
+    global initializers) and the dead side of a constant condition are
+    compiled into a scratch function context and thrown away; while that
+    is going on nothing else may change (cw_no_side_effects).
+  - Frames are laid out at the end (assemble.c, layout_frames), when the
+    call graph is complete: that is when a function is known to be
+    recursive or not, and the code that loads its frame pointer is
+    inserted in front of its body.
+  - The statement parser's functions are deliberately small and not
+    inlined (CW_NOINLINE): on the device their stack frames are what
+    limits nesting. See "Compiling on the device".
 
 
 Constant Folding
@@ -659,14 +846,17 @@ Examples:
 
 Mixed-type cases follow the standard C promotion rules:
 
-    1 + 2.0                →  f32.const 3.0       (int promoted to float)
+    1 + 2.0f               →  f32.const 3.0       (int promoted to float)
+    1 + 2.0                →  f64.const 3.0       (int promoted to double)
     (int)1 + 2LL           →  i64.const 3         (int extended to long long)
+    0x80000000 + 1LL       →  i64.const 2147483649  (unsigned: zero-extended)
 
 Cases that are *not* folded:
 
     - Division/modulo by zero (left as a runtime WASM trap).
-    - Signed INT_MIN/-1 and similar UB cases.
-    - Float modulo `%` (needs fmod() at compile time, intentionally skipped).
+    - INT_MIN / -1, LLONG_MIN / -1 and the matching % (left as a runtime
+      trap; "must be a constant expression" where a constant is required).
+    - A float-to-integer conversion whose value does not fit.
     - Bitwise/shift ops when either operand is a float literal.
     - Expressions where any operand is not a literal (variables, function
       calls, memory loads, etc.).
@@ -674,10 +864,14 @@ Cases that are *not* folded:
 Internals — 3-slot ring:
 
 The fold tracker keeps three slots (fold_p, fold_a, fold_b) recording the
-last three constants emitted, plus the byte offsets in the function's
-code buffer where each was written. A binary op only folds when fold_a
-and fold_b are still adjacent in the buffer — i.e., no non-const
-instructions were emitted between them. On a successful fold the
+last three constants emitted, plus the code buffer and the byte offsets
+in it where each was written. A slot counts only while its buffer is the
+one being written and the constant is still where it was put (the
+parser switches buffers for a for-loop increment and for scratch code).
+A binary op only folds when fold_a and fold_b are still adjacent in the
+buffer — i.e., no non-const instructions were emitted between them. The
+slots hold raw 32/64-bit and float values; signedness comes from the C
+type of the operand at the time of the fold. On a successful fold the
 predecessor slot fold_p slides into fold_a so an enclosing operation can
 continue folding against the literal that came before. Without this
 predecessor slot, an expression like `2 + 3 * 4` would only fold the
@@ -703,9 +897,9 @@ All four examples in tools/wasm/examples/ compile with c2wasm:
   ./c2wasm ../wasm/examples/bench.c -o bench.wasm
 
 Output sizes (unstripped):
-  rgb_cycle.wasm       341 bytes   (5 imports, 2 functions)
-  hsv_rainbow.wasm     316 bytes   (5 imports, 2 functions)
-  sos_flash.wasm       633 bytes   (9 imports, 3 functions)
+  rgb_cycle.wasm       423 bytes   (5 imports, 2 functions)
+  hsv_rainbow.wasm     369 bytes   (5 imports, 2 functions)
+  sos_flash.wasm       768 bytes   (9 imports, 3 functions)
 
 
 Testing
@@ -716,6 +910,8 @@ The test suite is in tools/c2wasm/test/. Run with:
   cd tools/c2wasm
   make test           # structural: compile + wasm-validate
   make test-runtime   # semantic: execute under node + diff output
+  make diff           # differential: same tests compiled by clang
+  make verify         # byte-exact comparison with test/baseline/
 
 `make test` compiles each .c file to .wasm and validates with
 wasm-validate. Reject tests (reject_*.c) verify that the compiler
@@ -744,7 +940,7 @@ The fold_basic/fold_nested/fold_unary/fold_compare/fold_mixed tests
 specifically pin down the constant-folding pass's behavior across
 i32/i64/f32/f64, arithmetic/bitwise/shift/comparison, mixed-type
 promotion, unary minus, and 3-slot nested-subexpression patterns.
-Currently 90 runtime tests. Most EXPECTED blocks were snapshotted from
+Currently 105 runtime tests. Most EXPECTED blocks were snapshotted from
 known-good compiler output via `node test/run_runtime.js --generate`
 (which writes a block for any clean-running test that lacks one) and
 then spot-checked against the inline `/* N */` intent comments;
@@ -752,6 +948,27 @@ predefined_macros is intentionally excluded (it embeds __DATE__/
 __TIME__/__LINE__, so its output is non-deterministic — structural
 coverage only). Regenerate after an intentional behavior change with
 `--generate` on the affected files.
+
+`make diff` (needs clang with the wasm32 target, and node) compiles every
+positive test with both c2wasm and clang, runs both modules under the
+same stub imports and compares what they print. This is the check that
+does not depend on anyone having written the right expected output: a
+snapshot taken from a wrong compiler agrees with that compiler, clang
+does not. Run it after any change to code generation. A test whose
+output depends on addresses is listed in ADDR_SENSITIVE in
+test/run_differential.js and reported as addr-skip; a test clang cannot
+build (c2wasm-only leniency) or whose clang module trips the stub
+harness is reported as clang-skip / run-skip.
+
+`make verify` compares each compiled test and example with the copy in
+test/baseline/. It detects any change in the generated code, wanted or
+not; after an intended change, check the suites above and regenerate
+with test/make_baseline.sh.
+
+The test/rv_*.c files are the regression tests for the December 2026
+review (R1..R54): macros, scopes, static locals, address-of, pointers,
+types, operators, control flow, initializers, constants, globals. Each
+was checked against clang before its EXPECTED block was generated.
 
 Test files cover: basic types, arithmetic, bitwise ops, comparisons,
 control flow (if/while/do/for/switch/break/continue), assignment ops,
@@ -769,7 +986,7 @@ double (f64) arithmetic/comparisons/globals/casts, for-loop with calls
 in both body and increment, const negative/char initializers, float %=
 and bitwise compound ops, switch fall-through and default-anywhere,
 comma operator, typed ternary (float/double/long long branches), double
-pre/post increment/decrement, double %/%= via fmod, f64 math imports
+pre/post increment/decrement, float/double % rejected, f64 math imports
 (sin/cos/tan/etc.), sizeof(type*) for pointer types, sizeof(long long),
 #if preprocessor negation and full expressions, pointer comma-separated
 declarations (int *a, *b;), pointer arithmetic smoke tests, bare return
@@ -799,12 +1016,19 @@ pointer aliases, and malloc/free/calloc/realloc import tests.
 
 Preprocessor tests: #if unsigned literal classification (1U, 100UL),
 #if unsigned 64-bit literal comparison, #if macro identifier/expression
-expansion (with recursion guard behavior), #if negative macro comparison,
+expansion (a macro cycle counts as 0), #if negative macro comparison,
 #if macro-literal-with-operator (e.g. 1ULL<<63, -1ULL), integer-literal
 width/signedness for large decimal/hex and U/L/LL suffix combinations,
 predefined macros (__LINE__/__FILE__/__DATE__/__TIME__/__COUNTER__/__STDC*).
 
-Rejection tests: undefined variables/functions/forward declarations,
+Rejection tests: over-long string literal, void value used, struct used
+as a number, function
+name used as a value, redeclaration in one scope (local, parameter,
+global), a header that includes itself, an identifier over 63
+characters, array sizes out of range, case outside a switch or with a
+non-constant label, nesting beyond the limits (parentheses, blocks, #if
+expressions), more fixed memory than a module may have,
+undefined variables/functions/forward declarations,
 unterminated block comments, void expression as operand, void/non-void
 ternary mismatch, const variable assignment, forward declaration param
 mismatch, #error directive, invalid octal/hex literals (both lexer and
@@ -817,6 +1041,33 @@ empty #if expressions.
 
 Adding a test: create a .c file in test/. Positive tests must compile
 to valid WASM. Files named reject_*.c must fail compilation.
+
+Sanitizer check: the compiler itself should run clean under
+AddressSanitizer and UBSan on every test and example (it does as of
+known-bugs #186). There is no make target for this; build with the
+sanitizer flags, scan the diagnostics, then restore the normal build:
+
+    cd tools/c2wasm
+    make clean
+    make CFLAGS="-O1 -g -fsanitize=address,undefined"
+    for f in test/*.c ../wasm/examples/*.c; do
+        ./c2wasm "$f" -o /dev/null 2>&1 |
+            grep -E "runtime error|Sanitizer" && echo "    ^ $f"
+    done
+    make clean && make
+
+The loop prints nothing when the compiler is clean. Do not rely on
+`make test` for this: a UBSan report does not change the exit code, and
+a reject_* test passes on any non-zero exit, including a sanitizer
+abort. This covers the standalone build only; the firmware
+configuration (C2WASM_EMBEDDED, smaller tables) needs a small driver
+that calls c2wasm_compile_buffer(), as cmd_compile() does. Both
+configurations were clean on every test, example and review
+reproduction after the December 2026 fixes (known-bugs #187-#195).
+
+Not covered by any target: a trap at run time (the node harness counts
+it as a failure, so there is no test for "recursion past the frame
+stack stops the script"), and anything on real hardware.
 
 
 Embedded Mode
@@ -834,6 +1085,26 @@ Platform abstraction (c2wasm_platform.h):
   host-provided callbacks. Fatal errors use longjmp(cw_bail) instead
   of exit(1). Diagnostic messages are routed through cw_on_error
   and cw_on_info function pointer callbacks.
+
+  Messages are not delivered at the moment they arise: in embedded mode
+  they are formatted into a 2 KB heap queue and handed to the callbacks
+  between top-level declarations and at the end of the compile, because
+  the host's print path needs more stack than the parser can spare at
+  the bottom of its recursion (see "Compiling on the device"). When one
+  function produces more than the queue holds, the rest is dropped and
+  "(more messages for this function were not shown)" is added.
+
+  A fatal error leaves through longjmp, so a heap block that only a C
+  local variable points to would be lost. Code that keeps such a block
+  across a call that can end the compile registers it with cw_hold()
+  and releases it with cw_unhold(); c2wasm_reset() frees what is still
+  held. Use that pattern for any new temporary of this kind.
+
+  cw_stack_floor (char *, NULL by default): the host may set it to the
+  lowest address of the stack the compiler runs on. The parser then
+  refuses to recurse when less than CW_STACK_RESERVE bytes are left and
+  ends the compile with an error. The firmware sets it; the simulator
+  leaves it NULL and relies on the nesting limits alone.
 
 Library API:
 
@@ -884,15 +1155,117 @@ Firmware embedding:
   (single-TU pattern, same as bas2wasm). Guarded by INCLUDE_C_COMPILER
   build flag in platformio.ini (enabled by default).
 
-  To fit in DRAM, embedded mode shrinks the Symbol struct (name[32]
-  instead of name[64], heap-allocated macro_val instead of char[128])
-  and dynamically allocates large arrays (syms, func_bufs, ctrl_stk,
-  data_buf) only during compilation. Transient heap cost: ~63KB.
+  To fit in DRAM, embedded mode uses smaller tables (see "Limits") and
+  allocates them (syms, func_bufs, ctrl_stk, data_buf, struct_types,
+  token buffers, message queue) only during compilation: about 54 KB,
+  plus a copy of the source, the names and macro bodies, the code being
+  generated and the finished module. About 5.4 KB of RAM is permanent.
 
   The compile CLI command compiles .c files on-device:
 
     compile /demo.c               compile to /demo.wasm
     compile /demo.c run           compile and auto-run
+
+
+Compiling on the device
+-----------------------
+
+On a cone the compiler runs inside the `compile` command, on the shell
+task's 8192-byte stack. About 7 KB of it is free when the compiler is
+entered. A recursive-descent parser uses stack in proportion to how
+deeply the source is nested, so the embedded build is arranged around
+that stack:
+
+  - Small frames. The statement parser is one small function per
+    statement kind, a type is 16 bytes, token text and names live in
+    static or heap buffers, and messages are formatted into a heap
+    queue (above). `else if` chains are a loop, not recursion.
+  - Nesting limits (see "Limits"), lower than in the standalone build.
+  - A stack check. cmd_compile() passes the bottom of the task's stack
+    in cw_stack_floor. Every place where the parser recurses
+    (statements, unary expressions, initializer lists, struct bodies,
+    #if sub-expressions, #include) first checks that CW_STACK_RESERVE
+    bytes (3072; 3584 before opening an include file) are still free.
+    If not, the compile ends with
+
+        error: code nested too deeply for the compiler's stack here
+        (split the expression, or move nested code into a function)
+
+    The reserve covers what runs below such a check without one of its
+    own: the rest of the parser between two recursion points (about
+    1.3 KB at most in the tests), the lexer and preprocessor, formatting
+    one message (about 1.1 KB through vsnprintf), the allocator, and an
+    interrupt frame.
+
+Where the numbers come from: the frame sizes are read from the built
+firmware (`entry a1, N` in the disassembly of firmware.elf), and a
+desktop build of the same sources with -finstrument-functions adds them
+up along the real call chain for each test and example. With the
+frames as of known-bugs #192 no test or example needs more than 2.4 KB
+below cmd_compile(); before, the example hsv_rainbow.c needed 8.2 KB.
+None of this has been measured on a cone. If the parser's functions
+grow, re-check: `xtensa-esp32s3-elf-objdump -d firmware.elf` and look at
+the `entry` instruction of parse_stmt, unary_lv, init_list, pp_unary,
+next_token and the functions between them.
+
+The simulator runs the same embedded build on a desktop stack, with
+cw_stack_floor unset: a program that is nested too deeply for a cone
+may still compile there, up to the nesting limits.
+
+A module can also be refused when it is loaded, not when it is
+compiled: the device's wasm3 allows a function 128 value slots (an
+int/float local or temporary is one, a double/long long two). A
+function with roughly 60 int locals or 30 double locals, less what its
+deepest expression needs, fails with
+
+    wasm: cannot compile setup(): compiling function overran its stack
+    height limit
+
+and the program does not start. The simulator and tools/fwhost have a
+much higher limit, so this shows only on a cone. Split the function.
+
+
+Limits
+------
+
+                                          firmware    standalone
+                                          build       build
+  Identifier length                       63          63
+  Struct tag / field name length          31          31
+  Symbols (variables in scope, functions,
+    macros, and the ConeZ API functions)  256         512
+    #include <conez_api.h> takes about 140 of them, which leaves a
+    program about 115 names of its own on the device, 370 standalone
+  Functions                               16          64
+  Parameters per function                 8           8
+  Scalar locals per function (WASM
+    locals, including compiler temps)     64          256
+  Nested loops/switches                   32          64
+  Statement nesting                       40          200
+    A loop or if with a braced body counts two: 19 of them inside each
+    other on the device, 99 standalone. An else-if chain does not nest.
+  Expression nesting                      24          200
+    Parentheses and call arguments count two and the expression itself
+    takes some: 10 nested parentheses or calls on the device, 98
+    standalone.
+  #if expression nesting                  16          200
+  #include nesting                        8           8
+  Macro expansions in progress            32 including open #includes
+  Macro expansions per compile            100,000     4,000,000
+  Conditional (#if/#ifdef) nesting        32          32
+  Struct types / fields per struct        8 / 8       64 / 32
+  Struct definitions nested in structs    4           4
+  Levels of pointer and array in a type   4           4
+  One array, struct or frame              24576 bytes
+  Data section (globals, static locals,
+    strings)                              4088 bytes  16376 bytes
+  All fixed memory (data + frames +
+    frame stack)                          28664 bytes (ends below 0x7000)
+  String literal, after concatenation     1021 characters
+
+Going over a limit is a compile error, not a silent truncation. The
+firmware build's lower numbers are what the device's RAM and the shell
+task's stack allow.
 
 
 Comparison with clang
@@ -905,10 +1278,11 @@ Comparison with clang
   Optimization         Constant folding    -O2 (dead code, inlining, etc.)
   Output size          Slightly larger     Smaller (optimized)
   C coverage           Subset (see above)  Full C11/C17
-  bulk-memory          Not used            -mbulk-memory for memcpy/memset
+  bulk-memory          memory.fill for     -mbulk-memory for memcpy/memset
+                       local initializers
   Debug info           None                Optional (-g)
   Portability          Any C compiler      Requires LLVM target support
 
 For simple LED/sensor programs, c2wasm produces functionally identical
-output. For programs requiring structs, full pointer semantics, or
-advanced optimization, use clang.
+output. For programs requiring typedef, enum, unions, function
+pointers, struct assignment, or advanced optimization, use clang.

@@ -117,6 +117,19 @@ extension and compiles as needed:
 
 Compiler diagnostics (errors and info) appear in the console widget.
 
+The simulator is more permissive than a cone in two places, so a C
+program that works here can still fail there:
+
+  - Nesting. The embedded c2wasm has the same nesting limits as on the
+    device, but on a cone it also checks the shell task's 8 KB stack and
+    may stop earlier ("code nested too deeply for the compiler's stack
+    here"). See "Compiling on the device" in c2wasm.txt.
+  - Function size. The simulator's wasm3 accepts far larger functions
+    than the device's (128 value slots per function there). A cone
+    refuses such a module at start: "wasm: cannot compile setup():
+    compiling function overran its stack height limit". See
+    wasm-api.txt.
+
 
 GUI Layout
 ----------

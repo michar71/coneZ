@@ -18,9 +18,9 @@ static int find_or_add_ftype(int np, const uint8_t *p, int nr, const uint8_t *r)
     }
     if (nftypes >= 128) { cw_fatal("too many function types\n"); }
     ftypes[nftypes].np = np;
-    memcpy(ftypes[nftypes].p, p, np);
+    if (np > 0) memcpy(ftypes[nftypes].p, p, np);   /* p / r may be NULL when the count is 0 */
     ftypes[nftypes].nr = nr;
-    memcpy(ftypes[nftypes].r, r, nr);
+    if (nr > 0) memcpy(ftypes[nftypes].r, r, nr);
     return nftypes++;
 }
 
@@ -32,9 +32,150 @@ static int find_func_by_name(const char *name) {
     return -1;
 }
 
+static void sort_fixups(FuncCtx *f) {
+    /* by code position: a for-loop's increment is appended after the body,
+     * so the entries are not always in order */
+    for (int a = 1; a < f->ncall_fixups; a++) {
+        int v = f->call_fixups[a], b = a - 1;
+        while (b >= 0 && f->call_fixups[b] > v) { f->call_fixups[b + 1] = f->call_fixups[b]; b--; }
+        f->call_fixups[b + 1] = v;
+    }
+}
+
+/* The stack pointer for the frames of recursive functions is the wasm
+ * global after the fixed ones and the program's own. */
+#define GLOBAL_SP (CW_NUM_GLOBALS + cw_nuser_globals)
+
+/* Give every function's frame (its arrays, structs and address-taken
+ * variables) a place in memory and add the code that loads the frame
+ * pointer.
+ *
+ * A function that cannot be active twice at once gets a fixed region right
+ * after the data: its frame pointer is a constant, there is nothing to
+ * undo on return, and the memory sits low in the address space where the
+ * device's page cache is fastest. A function on a call cycle (recursion)
+ * needs a frame per activation: those come off a stack that grows down
+ * from *sp_top, with a check that traps instead of running into the data.
+ *
+ * Returns the first free address after everything laid out. */
+static int layout_frames(int *uses_sp, int *sp_top) {
+    *uses_sp = 0;
+    *sp_top = 0;
+
+    /* which functions can reach themselves: transitive closure of the call graph */
+    for (int k = 0; k < nfuncs; k++)
+        for (int i = 0; i < nfuncs; i++)
+            if (cw_callgraph[i][k >> 3] & (1 << (k & 7)))
+                for (int w = 0; w < (int)sizeof(cw_callgraph[0]); w++)
+                    cw_callgraph[i][w] |= cw_callgraph[k][w];
+
+    int pos = (data_len + 7) & ~7;
+    int rec_bytes = 0;
+    int base[MAX_FUNCS];
+    for (int i = 0; i < nfuncs; i++) {
+        FuncCtx *f = &func_bufs[i];
+        base[i] = -1;
+        if (f->frame_size <= 0 || f->fp_local < 0) continue;
+        int fsz = (f->frame_size + 7) & ~7;
+        if (cw_callgraph[i][i >> 3] & (1 << (i & 7))) {
+            rec_bytes += fsz;           /* recursive: on the stack */
+        } else {
+            base[i] = pos;
+            pos += fsz;
+        }
+    }
+
+    int stack_base = pos;
+    if (rec_bytes > 0) {
+        /* Every byte of it comes out of the script's heap, so it is sized
+         * for a moderate depth, not for the worst case; running out is a
+         * trap (the check in the prologue below), not a corrupted global. */
+        int want = rec_bytes * CW_RECURSION_DEPTH;
+        if (want < CW_STACK_MIN) want = CW_STACK_MIN;
+        if (want > CW_STACK_MAX) want = CW_STACK_MAX;
+        if (want < rec_bytes * 2) want = rec_bytes * 2;
+        if (pos + want > CW_MEM_LIMIT && pos + rec_bytes * 2 <= CW_MEM_LIMIT)
+            want = (CW_MEM_LIMIT - pos) & ~7;
+        pos += want;
+        *uses_sp = 1;
+        *sp_top = pos;
+    }
+    if (pos > CW_MEM_LIMIT) {
+        cw_error("%s: error: globals and local arrays need %d bytes of memory, the limit is %d\n",
+                 src_file ? src_file : "<input>", pos, CW_MEM_LIMIT);
+        had_error = 1;
+        return pos;
+    }
+
+    for (int i = 0; i < nfuncs; i++) {
+        FuncCtx *f = &func_bufs[i];
+        if (f->frame_size <= 0 || f->fp_local < 0) continue;
+        int fsz = (f->frame_size + 7) & ~7;
+        int dynamic = (base[i] < 0);
+        Buf nc; buf_init(&nc);
+
+        if (!dynamic) {
+            buf_byte(&nc, OP_I32_CONST); buf_sleb(&nc, base[i]);
+            buf_byte(&nc, OP_LOCAL_SET); buf_uleb(&nc, f->fp_local);
+        } else {
+            /* fp = sp - size; if (fp < stack_base) trap; sp = fp.
+             * The comparison is signed: with little data in front of the
+             * stack, sp - size goes below zero (all the values involved
+             * are under CW_MEM_LIMIT, so signed is exact). */
+            buf_byte(&nc, OP_GLOBAL_GET); buf_uleb(&nc, GLOBAL_SP);
+            buf_byte(&nc, OP_I32_CONST); buf_sleb(&nc, fsz);
+            buf_byte(&nc, OP_I32_SUB);
+            buf_byte(&nc, OP_LOCAL_TEE); buf_uleb(&nc, f->fp_local);
+            buf_byte(&nc, OP_I32_CONST); buf_sleb(&nc, stack_base);
+            buf_byte(&nc, OP_I32_LT_S);
+            buf_byte(&nc, OP_IF); buf_byte(&nc, WASM_VOID);
+            buf_byte(&nc, OP_UNREACHABLE);
+            buf_byte(&nc, OP_END);
+            buf_byte(&nc, OP_LOCAL_GET); buf_uleb(&nc, f->fp_local);
+            buf_byte(&nc, OP_GLOBAL_SET); buf_uleb(&nc, GLOBAL_SP);
+        }
+
+        /* copy the body; a recursive function gives its frame back in front
+         * of every return (the value being returned is already on the wasm
+         * stack and is not disturbed) */
+        sort_fixups(f);
+        int fix = 0, rs = 0, from = 0;
+        while (from < f->code.len || rs < f->nret_sites) {
+            int upto = (dynamic && rs < f->nret_sites) ? f->ret_sites[rs] : f->code.len;
+            if (upto > f->code.len) upto = f->code.len;
+            int shift = nc.len - from;
+            while (fix < f->ncall_fixups && f->call_fixups[fix] < upto)
+                f->call_fixups[fix++] += shift;
+            buf_bytes(&nc, f->code.data + from, upto - from);
+            from = upto;
+            if (dynamic && rs < f->nret_sites) {
+                buf_byte(&nc, OP_LOCAL_GET); buf_uleb(&nc, f->fp_local);
+                buf_byte(&nc, OP_I32_CONST); buf_sleb(&nc, fsz);
+                buf_byte(&nc, OP_I32_ADD);
+                buf_byte(&nc, OP_GLOBAL_SET); buf_uleb(&nc, GLOBAL_SP);
+                rs++;
+            } else if (from >= f->code.len) {
+                break;
+            }
+        }
+        cw_free(f->code.data);
+        f->code = nc;
+        f->nret_sites = 0;
+    }
+    return pos;
+}
+
+static int n_wasm_globals;
+
 Buf assemble_to_buf(void) {
     nftypes = 0;
     Buf out; buf_init(&out);
+
+    /* --- Frames: must come first, it adds code --- */
+    int uses_sp = 0, sp_top = 0;
+    int mem_end = layout_frames(&uses_sp, &sp_top);
+    n_wasm_globals = CW_NUM_GLOBALS + cw_nuser_globals + (uses_sp ? 1 : 0);
+    if (had_error) return out;
 
     /* WASM magic + version */
     buf_bytes(&out, "\0asm", 4);
@@ -53,15 +194,7 @@ Buf assemble_to_buf(void) {
     for (int i = 0; i < nfuncs; i++) {
         FuncCtx *f = &func_bufs[i];
         if (f->ncall_fixups == 0) continue;
-        /* Sort fixups by code position (for-loop increment splicing can
-         * produce out-of-order entries) */
-        for (int a = 0; a < f->ncall_fixups - 1; a++)
-            for (int b = a + 1; b < f->ncall_fixups; b++)
-                if (f->call_fixups[a] > f->call_fixups[b]) {
-                    int tmp = f->call_fixups[a];
-                    f->call_fixups[a] = f->call_fixups[b];
-                    f->call_fixups[b] = tmp;
-                }
+        sort_fixups(f);
         Buf nc; buf_init(&nc);
         int fix = 0;
         for (int pos = 0; pos < f->code.len; ) {
@@ -89,6 +222,7 @@ Buf assemble_to_buf(void) {
         }
         cw_free(f->code.data);
         f->code = nc;
+        f->ncall_fixups = 0;
     }
 
     /* --- Collect type indices for used imports --- */
@@ -155,7 +289,7 @@ Buf assemble_to_buf(void) {
     {
         /* Calculate minimum pages needed for data + FMT_BUF + some heap */
         int min_bytes = FMT_BUF_ADDR + 256;  /* printf buffer area + margin */
-        if (data_len > min_bytes) min_bytes = data_len;
+        if (mem_end > min_bytes) min_bytes = mem_end;
         int min_pages = (min_bytes + 0xFFFF) >> 16;
         if (min_pages < 1) min_pages = 1;
 
@@ -169,10 +303,12 @@ Buf assemble_to_buf(void) {
 
     /* --- Global Section (6) --- */
     {
-        int heap_start = (data_len + 3) & ~3;
+        /* The host's allocator starts above everything the compiler laid
+         * out. Never 0: that would switch the low heap off. */
+        int heap_start = (mem_end + 7) & ~7;
 
         Buf sec; buf_init(&sec);
-        buf_uleb(&sec, nglobals);
+        buf_uleb(&sec, n_wasm_globals);
 
         /* Global 0: _heap_ptr */
         buf_byte(&sec, WASM_I32); buf_byte(&sec, 0x01);
@@ -182,25 +318,37 @@ Buf assemble_to_buf(void) {
         buf_byte(&sec, WASM_I32); buf_byte(&sec, 0x01);
         buf_byte(&sec, OP_I32_CONST); buf_sleb(&sec, 0); buf_byte(&sec, OP_END);
 
-        /* User globals (2-based) — use stored init values */
-        for (int i = 0; i < nsym; i++) {
-            if (syms[i].kind != SYM_GLOBAL) continue;
-            uint8_t gt = ctype_to_wasm(syms[i].ctype);
-            buf_byte(&sec, gt); buf_byte(&sec, 0x01);
-            if (gt == WASM_F64) {
-                buf_byte(&sec, OP_F64_CONST);
-                buf_f64(&sec, syms[i].init_dval);
-            } else if (gt == WASM_F32) {
-                buf_byte(&sec, OP_F32_CONST);
-                buf_f32(&sec, syms[i].init_fval);
-            } else if (gt == WASM_I64) {
-                buf_byte(&sec, OP_I64_CONST);
-                buf_sleb64(&sec, syms[i].init_llval);
-            } else {
-                buf_byte(&sec, OP_I32_CONST);
-                buf_sleb(&sec, syms[i].init_ival);
+        /* The program's scalar globals (ST_GLOBAL), in index order: the
+         * symbol table keeps file-scope symbols in the order they were
+         * declared. */
+        {
+            int emitted = 0;
+            for (int i = 0; i < nsym; i++) {
+                Symbol *g = &syms[i];
+                if (g->kind != SYM_GLOBAL || g->storage != ST_GLOBAL) continue;
+                if (g->idx != CW_NUM_GLOBALS + emitted)
+                    cw_fatal("c2wasm: BUG: global '%s' out of order\n", g->name);
+                emitted++;
+                buf_byte(&sec, ctype_to_wasm(g->ctype)); buf_byte(&sec, 0x01);
+                if (g->ctype == CT_DOUBLE) {
+                    buf_byte(&sec, OP_F64_CONST); buf_f64(&sec, g->cval_f);
+                } else if (g->ctype == CT_FLOAT) {
+                    buf_byte(&sec, OP_F32_CONST); buf_f32(&sec, (float)g->cval_f);
+                } else if (ctype_is_i64(g->ctype)) {
+                    buf_byte(&sec, OP_I64_CONST); buf_sleb64(&sec, g->cval_i);
+                } else {
+                    buf_byte(&sec, OP_I32_CONST); buf_sleb(&sec, (int32_t)g->cval_i);
+                }
+                buf_byte(&sec, OP_END);
             }
-            buf_byte(&sec, OP_END);
+            if (emitted != cw_nuser_globals)
+                cw_fatal("c2wasm: BUG: %d of %d globals found\n", emitted, cw_nuser_globals);
+        }
+
+        /* Last: stack pointer, only when a recursive function has a frame. */
+        if (uses_sp) {
+            buf_byte(&sec, WASM_I32); buf_byte(&sec, 0x01);
+            buf_byte(&sec, OP_I32_CONST); buf_sleb(&sec, sp_top); buf_byte(&sec, OP_END);
         }
 
         buf_section(&out, 6, &sec);
@@ -285,13 +433,16 @@ Buf assemble_to_buf(void) {
     }
 
     /* --- Data Section (11) --- */
-    if (data_len > 0) {
+    /* The first CW_DATA_BASE bytes of memory are left alone, so that no
+     * object has address 0. Zero bytes are written too: the host may reuse
+     * a memory block from an earlier run. */
+    if (data_len > CW_DATA_BASE) {
         Buf sec; buf_init(&sec);
         buf_uleb(&sec, 1);
         buf_byte(&sec, 0x00);
-        buf_byte(&sec, OP_I32_CONST); buf_sleb(&sec, 0); buf_byte(&sec, OP_END);
-        buf_uleb(&sec, data_len);
-        buf_bytes(&sec, data_buf, data_len);
+        buf_byte(&sec, OP_I32_CONST); buf_sleb(&sec, CW_DATA_BASE); buf_byte(&sec, OP_END);
+        buf_uleb(&sec, data_len - CW_DATA_BASE);
+        buf_bytes(&sec, data_buf + CW_DATA_BASE, data_len - CW_DATA_BASE);
         buf_section(&out, 11, &sec);
         buf_free(&sec);
     }
@@ -301,6 +452,7 @@ Buf assemble_to_buf(void) {
 
 void assemble(const char *outpath) {
     Buf out = assemble_to_buf();
+    if (had_error) { buf_free(&out); return; }
 
     FILE *fp = fopen(outpath, "wb");
     if (!fp) { cw_fatal("Cannot open %s for writing\n", outpath); }
@@ -317,6 +469,6 @@ void assemble(const char *outpath) {
     for (int i = 0; i < IMP_COUNT; i++)
         if (imp_used[i]) num_imp++;
     cw_info("  %d imports, %d functions, %d globals, %d bytes data\n",
-           num_imp, nfuncs, nglobals, data_len);
+           num_imp, nfuncs, n_wasm_globals, data_len - CW_DATA_BASE);
     buf_free(&out);
 }

@@ -295,12 +295,15 @@ typedef enum {
     TYPE_ARRAY
 } TypeKind;
 
+/* Kept small (16 bytes): one of these is in every symbol and struct field,
+ * and several are live in each frame of the recursive expression parser,
+ * which on the device runs on an 8 KB task stack. */
 typedef struct {
-    TypeKind kinds[MAX_TYPE_DEPTH];
-    CType base;
-    int sizes[MAX_TYPE_DEPTH];  /* For arrays: element count, -1 for pointers */
-    int depth;  /* Total depth of pointer/array nesting */
-    int struct_id; /* index into struct_types[] when base == CT_STRUCT, else -1 */
+    uint8_t kinds[MAX_TYPE_DEPTH];  /* TypeKind, outermost first */
+    int16_t sizes[MAX_TYPE_DEPTH];  /* For arrays: element count (at most CW_MAX_OBJECT), -1 for pointers */
+    uint8_t base;                   /* CType */
+    int8_t depth;                   /* Total depth of pointer/array nesting */
+    int16_t struct_id;              /* index into struct_types[] when base == CT_STRUCT, else -1 */
 } TypeInfo;
 
 /* Type constructors */
@@ -357,7 +360,7 @@ int struct_add_field(int sid, const char *name, TypeInfo t);
 int struct_find_field(int sid, const char *name);  /* field index, -1 if missing */
 
 /* ================================================================
- *  Symbol Table
+ *  Limits
  * ================================================================ */
 
 #ifdef C2WASM_EMBEDDED
@@ -367,6 +370,15 @@ int struct_find_field(int sid, const char *name);  /* field index, -1 if missing
 #define MAX_STRINGS  4096
 #define CW_MAX_LOCALS  64
 #define CW_MAX_FIXUPS  128
+/* Nesting limits: the parser is recursive, and a program nested deeper
+ * than this stops the compile with an error. On the device the compiler
+ * runs on the shell task's 8 KB stack and these alone would not be enough
+ * (a level of nesting costs between 100 and 400 bytes depending on what it
+ * is): there the stack itself is checked as well, see CW_STACK_RESERVE. */
+#define CW_MAX_EXPR_DEPTH   24      /* 12 levels of parentheses or nested calls */
+#define CW_MAX_STMT_DEPTH   40      /* a loop or if with a braced body is two levels */
+#define CW_MAX_PP_DEPTH     16
+#define CW_MAX_MACRO_EXPANSIONS 100000
 #else
 #define MAX_SYMS     512
 #define MAX_FUNCS    64
@@ -374,69 +386,102 @@ int struct_find_field(int sid, const char *name);  /* field index, -1 if missing
 #define MAX_STRINGS  16384
 #define CW_MAX_LOCALS  256
 #define CW_MAX_FIXUPS  1024
+#define CW_MAX_EXPR_DEPTH   200
+#define CW_MAX_STMT_DEPTH   200
+#define CW_MAX_PP_DEPTH     200
+#define CW_MAX_MACRO_EXPANSIONS 4000000
 #endif
 #define FMT_BUF_ADDR 0xF000
 
+/* Longest identifier. Longer ones are an error in the lexer, so a name is
+ * never stored or compared in a shortened form. */
+#define CW_MAX_IDENT  63
+/* Size of the token text buffers (string literals, identifiers). */
+#define TOK_SVAL_MAX  1024
+
+/* Linear-memory layout (see "Memory Layout" in documentation/c2wasm.txt):
+ *   [0 .. CW_DATA_BASE)      reserved, so no object has address 0 (NULL)
+ *   [CW_DATA_BASE .. data)   global arrays and structs, globals whose address
+ *                            is taken, static locals, string literals
+ *   [.. frames)              frames of functions that are not recursive
+ *   [.. stack)               stack for the frames of recursive functions
+ *   [heap ..)                _heap_ptr: the host allocator starts here
+ * Everything up to the heap must stay below CW_MEM_LIMIT. (File-scope
+ * scalars whose address is never taken are wasm globals, not memory.) */
+#define CW_DATA_BASE        8
+#define CW_MEM_LIMIT        0x7000
+/* Largest single object (array, struct, frame). */
+#define CW_MAX_OBJECT       0x6000
+/* The stack for the frames of recursive functions: room for this many
+ * activations of all of them together... */
+#define CW_RECURSION_DEPTH 64
+#define CW_STACK_MIN  1024        /* ...but at least this many bytes */
+#define CW_STACK_MAX  4096        /* ...and at most this (always room for two) */
+
+/* Stack the recursive parser must still have at each nesting step when the
+ * host has told it where the stack ends (cw_stack_floor, see
+ * c2wasm_platform.h). It covers what runs below such a step without a
+ * check of its own: the non-recursive part of the parser, the lexer and
+ * preprocessor, formatting a message, the allocator, an interrupt frame.
+ * Derived from the frame sizes in the firmware ELF; see
+ * documentation/c2wasm.txt, "Compiling on the device". */
+#define CW_STACK_RESERVE          3072
+#define CW_STACK_RESERVE_INCLUDE  3584   /* ...and to open and read an #include file */
+
+#define CW_MAX_STRUCT_NEST 4      /* struct definitions inside struct definitions */
+#define CW_MAX_INCLUDE_DEPTH 8    /* #include files open at once */
+#define CW_MAX_INPUT_DEPTH   32   /* those plus macro expansions in progress */
+
+/* ================================================================
+ *  Symbol Table
+ * ================================================================ */
+
 typedef enum {
     SYM_GLOBAL,    /* global variable */
-    SYM_LOCAL,     /* function-local variable */
+    SYM_LOCAL,     /* function-local variable (including static locals) */
     SYM_FUNC,      /* user-defined function */
     SYM_IMPORT,    /* ConeZ API import */
     SYM_DEFINE,    /* #define macro */
+    SYM_DEAD,      /* #undef'd macro: free slot, reused by the next #define */
 } SymKind;
 
+/* Where a variable lives. */
+enum {
+    ST_NONE = 0,
+    ST_LOCAL,      /* wasm local `idx` */
+    ST_GLOBAL,     /* wasm global `idx`: a file-scope scalar whose address is never taken */
+    ST_ABS,        /* linear memory at address mem_off (globals, static locals) */
+    ST_FRAME,      /* linear memory at frame base + mem_off (arrays, structs,
+                      and scalars whose address is taken) */
+};
+
 typedef struct {
-#ifdef C2WASM_EMBEDDED
-    char name[32];
-    /* macro value — heap-allocated in embedded mode */
-    char *macro_val;
-#else
-    char name[64];
-    /* macro value */
-    char macro_val[128];
-#endif
+    char *name;         /* heap copy, or a string constant when !name_owned */
+    char *macro_val;    /* SYM_DEFINE: replacement text (heap), NULL if empty */
     SymKind kind;
-    CType ctype;        /* return type for functions, var type for vars */
-    TypeInfo type_info; /* extended type info for pointers/arrays */
-    int idx;            /* WASM global/local/func index */
+    CType ctype;        /* functions: return type. Variables: the type of the
+                           value on the wasm stack -- CT_INT for pointers and
+                           arrays (an address), CT_STRUCT for struct values */
+    TypeInfo type_info; /* full type (functions: the return type) */
+    int idx;            /* wasm local index (ST_LOCAL) / function index */
     int imp_id;         /* IMP_xxx for imports, -1 otherwise */
     int scope;          /* scope depth (0=global) */
+    int mem_off;        /* ST_ABS: address. ST_FRAME: offset in the frame */
     /* function info */
     int param_count;
     CType param_types[8];
-    int is_static;
-    int is_const;       /* 1 if variable is const-qualified */
-    int is_defined;     /* 1 if function body has been compiled */
-    int is_float_macro; /* 1 if macro value is a float */
-    /* global init value (for SYM_GLOBAL) */
-    int32_t init_ival;
-    float init_fval;
-    double init_dval;
-    int64_t init_llval;
-    /* local variable info */
-    int stack_offset;   /* Stack frame offset for locals (for & operator) */
-    int is_lvalue;      /* 1 if this symbol can be assigned to */
-    int is_mem_backed;  /* local scalar spilled to linear memory */
-    int mem_off;        /* linear memory offset for spilled local */
+    uint8_t storage;    /* ST_xxx */
+    uint8_t name_owned;
+    uint8_t is_static;
+    uint8_t is_const;   /* variable is const-qualified */
+    uint8_t is_defined; /* function: body compiled. Global: has an initializer */
+    uint8_t has_cval;   /* const scalar whose value is known at compile time */
+    uint8_t pp_active;  /* macro: its value is being evaluated by #if (preproc.c) */
+    int64_t cval_i;     /* has_cval: integer value (integer types) */
+    double  cval_f;     /* has_cval: value (float / double) */
 } Symbol;
 
-/* Null-safe macro_val check (pointer in embedded, char[] in standalone) */
-#ifdef C2WASM_EMBEDDED
 #define HAS_MACRO_VAL(s) ((s)->macro_val && (s)->macro_val[0])
-#else
-#define HAS_MACRO_VAL(s) ((s)->macro_val[0])
-#endif
-
-static inline void set_macro_val(Symbol *s, const char *value) {
-#ifdef C2WASM_EMBEDDED
-    cw_free(s->macro_val);
-    int len = (int)strlen(value);
-    s->macro_val = (char *)cw_malloc(len + 1);
-    if (s->macro_val) memcpy(s->macro_val, value, len + 1);
-#else
-    snprintf(s->macro_val, sizeof(s->macro_val), "%s", value);
-#endif
-}
 
 /* ================================================================
  *  Function Context (code generation)
@@ -453,7 +498,23 @@ typedef struct {
     CType return_type;
     int call_fixups[CW_MAX_FIXUPS];
     int ncall_fixups;
+    /* Memory-backed locals (arrays, structs, address-taken scalars) live in
+     * a frame; fp_local holds its base. The assembler decides where the
+     * frame is (see apply_frames in assemble.c). */
+    int frame_size;
+    int fp_local;        /* -1 until the function needs a frame */
+    int *ret_sites;      /* code offset of every `return` opcode (heap) */
+    int nret_sites, ret_cap;
+    /* Temporary locals are pooled (cw_tmp_get / cw_tmp_put) so a function
+     * needs as many as are live at once, not one per use.
+     * 0 = not a temporary, 1 = free temporary, 2 = temporary in use. */
+    uint8_t tmp_state[CW_MAX_LOCALS];
+    int sw_pass_local;   /* second-pass flag shared by the switches (stmt.c), -1 = none */
 } FuncCtx;
+
+/* func_bufs[CW_SCRATCH_FUNC] is a spare context: constant expressions and
+ * sizeof operands are compiled into it and thrown away. */
+#define CW_SCRATCH_FUNC MAX_FUNCS
 
 /* ================================================================
  *  Control Flow Stack
@@ -506,6 +567,7 @@ enum {
  *  Global Compiler State
  * ================================================================ */
 
+/* The tables have one extra function slot: CW_SCRATCH_FUNC. */
 #ifdef C2WASM_EMBEDDED
 extern Symbol *syms;
 extern FuncCtx *func_bufs;
@@ -513,7 +575,7 @@ extern CtrlEntry *ctrl_stk;
 extern char *data_buf;
 #else
 extern Symbol syms[MAX_SYMS];
-extern FuncCtx func_bufs[MAX_FUNCS];
+extern FuncCtx func_bufs[MAX_FUNCS + 1];
 extern CtrlEntry ctrl_stk[MAX_CTRL];
 extern char data_buf[MAX_STRINGS];
 #endif
@@ -525,6 +587,8 @@ extern int ctrl_sp;
 extern int block_depth;
 extern int data_len;
 
+/* The text being lexed: the source file, an #include'd file or a macro's
+ * replacement text (see the input stack in lexer.c). */
 extern char *source;
 extern int src_len;
 extern int src_pos;
@@ -538,21 +602,33 @@ extern int tok_int_is_64;
 extern int tok_int_unsigned;
 extern float tok_fval;
 extern double tok_dval;      /* double-precision float literal value */
-extern char tok_sval[1024];  /* string/name value */
+extern char *tok_sval;       /* string/name value (TOK_SVAL_MAX bytes) */
 extern int tok_slen;         /* string literal length */
 
 extern int had_error;
-extern int nglobals;    /* number of WASM globals (0=_heap_ptr, 1+=user) */
 
 #define GLOBAL_HEAP_PTR 0
 #define GLOBAL_LINE     1
+#define CW_NUM_GLOBALS  2    /* then the program's scalar globals, then the
+                                stack pointer when a module needs it */
 
 extern int has_setup;
 extern int has_loop;
-extern int type_had_pointer;
 extern int type_had_const;
 extern int type_had_unsigned;
 extern int type_last_struct_id;   /* struct ID after parse_type_spec, or -1 */
+extern int cw_type_static;        /* parse_type_spec saw 'static' */
+
+/* > 0 while compiling code that is thrown away (sizeof operand, constant
+ * expression): nothing that outlives the expression may be changed. */
+extern int cw_no_side_effects;
+
+/* File-scope scalars held in wasm globals (ST_GLOBAL): their indices follow
+ * the CW_NUM_GLOBALS fixed ones. */
+extern int cw_nuser_globals;
+
+/* cw_callgraph[f] has bit g set when function f calls function g. */
+extern uint8_t cw_callgraph[MAX_FUNCS][(MAX_FUNCS + 7) / 8];
 
 /* ================================================================
  *  Helpers
@@ -560,68 +636,52 @@ extern int type_last_struct_id;   /* struct ID after parse_type_spec, or -1 */
 
 #define CODE (&func_bufs[cur_func].code)
 
-static inline void error_at(const char *msg) {
-    cw_error("%s:%d: error: %s\n", src_file ? src_file : "<input>", line_num, msg);
-    had_error = 1;
-}
+#if defined(__GNUC__) || defined(__clang__)
+#define CW_NOINLINE __attribute__((noinline))
+#define CW_PRINTF(a, b) __attribute__((format(printf, a, b)))
+#else
+#define CW_NOINLINE
+#define CW_PRINTF(a, b)
+#endif
 
-static inline void error_fmt(const char *fmt, ...) {
-    char buf[256];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, ap);
-    va_end(ap);
-    error_at(buf);
-}
+/* main.c */
+void error_at(const char *msg);
+void cw_stack_fatal(void);
+void error_fmt(const char *fmt, ...) CW_PRINTF(1, 2);
+void warn_fmt(const char *fmt, ...) CW_PRINTF(1, 2);
+Symbol *find_sym(const char *name);                 /* variable / function / import */
+Symbol *find_sym_kind(const char *name, SymKind kind);
+Symbol *add_sym(const char *name, SymKind kind, CType ct);
+Symbol *add_sym_static(const char *name, SymKind kind, CType ct);  /* name not copied */
+void cw_sym_release(Symbol *s);                     /* free what a symbol owns */
+void *cw_hold(void *p);     /* p is freed by c2wasm_reset() if the compile ends early... */
+void cw_unhold(void *p);    /* ...until it is released again */
+void cw_pop_scope(int target_scope);
+int add_string(const char *s, int len);
+int add_data_zeros(int size, int align);
+int alloc_local(uint8_t wtype);
+int cw_tmp_get(uint8_t wtype);          /* borrow a temporary local */
+void cw_tmp_put(int idx);               /* give it back */
+int cw_frame_alloc(int size, int align);
+int cw_fp_local(void);
+void cw_add_ret_site(void);
 
-static inline Symbol *find_sym(const char *name) {
-    /* Search from end to find innermost scope first */
-    for (int i = nsym - 1; i >= 0; i--)
-        if (strcmp(syms[i].name, name) == 0 && syms[i].scope <= cur_scope)
-            return &syms[i];
-    return NULL;
-}
-
-static inline Symbol *find_sym_kind(const char *name, SymKind kind) {
-    for (int i = nsym - 1; i >= 0; i--)
-        if (syms[i].kind == kind && strcmp(syms[i].name, name) == 0)
-            return &syms[i];
-    return NULL;
-}
-
-static inline Symbol *add_sym(const char *name, SymKind kind, CType ct) {
-    if (nsym >= MAX_SYMS) { cw_fatal("%s:%d: error: too many symbols\n", src_file ? src_file : "<input>", line_num); }
-    Symbol *s = &syms[nsym++];
-    memset(s, 0, sizeof(*s));
-    snprintf(s->name, sizeof(s->name), "%s", name);
-    s->kind = kind;
-    s->ctype = ct;
-    s->imp_id = -1;
-    s->scope = cur_scope;
-    return s;
-}
-
-static inline int add_string(const char *s, int len) {
-    if (data_len + len + 1 > MAX_STRINGS) { error_at("string table full"); return 0; }
-    int off = data_len;
-    memcpy(data_buf + data_len, s, len);
-    data_buf[data_len + len] = 0;
-    data_len += len + 1;
-    return off;
-}
-
-static inline int add_data_zeros(int size, int align) {
-    if (align < 1) align = 1;
-    int off = (data_len + (align - 1)) & ~(align - 1);
-    if (off + size > MAX_STRINGS) { error_at("data section full"); return 0; }
-    if (off > data_len) memset(data_buf + data_len, 0, off - data_len);
-    memset(data_buf + off, 0, size);
-    data_len = off + size;
-    return off;
-}
+static inline int cw_is_ident_start(int c) { return isalpha(c) || c == '_'; }
+static inline int cw_is_ident_char(int c)  { return isalnum(c) || c == '_'; }
 
 static inline int ctype_is_unsigned(CType ct) {
     return ct == CT_UCHAR || ct == CT_UINT || ct == CT_ULONG_LONG;
+}
+static inline int ctype_is_i64(CType ct) {
+    return ct == CT_LONG_LONG || ct == CT_ULONG_LONG;
+}
+static inline int ctype_is_float(CType ct) {
+    return ct == CT_FLOAT || ct == CT_DOUBLE;
+}
+static inline int ctype_sizeof(CType ct) {
+    if (ct == CT_CHAR || ct == CT_UCHAR || ct == CT_VOID) return 1;
+    if (ct == CT_LONG_LONG || ct == CT_ULONG_LONG || ct == CT_DOUBLE) return 8;
+    return 4;
 }
 
 static inline uint8_t ctype_to_wasm(CType ct) {
@@ -634,14 +694,6 @@ static inline uint8_t ctype_to_wasm(CType ct) {
     }
 }
 
-static inline int alloc_local(uint8_t wtype) {
-    FuncCtx *f = &func_bufs[cur_func];
-    if (f->nlocals >= CW_MAX_LOCALS) { cw_fatal("%s:%d: error: too many locals\n", src_file ? src_file : "<input>", line_num); }
-    int idx = f->nparams + f->nlocals;
-    f->local_types[f->nlocals++] = wtype;
-    return idx;
-}
-
 /* ================================================================
  *  Constant folding slots
  *
@@ -651,6 +703,12 @@ static inline int alloc_local(uint8_t wtype) {
  *  predecessor fold_p slides into fold_a so an enclosing op can fold against
  *  it. Non-const emits break adjacency naturally because the next const
  *  won't satisfy `fold_b.buf_end == CODE->len`.
+ *
+ *  A slot is (buffer, start, end) and the buffer is always the current
+ *  function's code Buf, so the slots must be cleared (fold_reset) whenever
+ *  that Buf's contents are swapped for another buffer or its length is
+ *  rewound: otherwise offsets recorded in one buffer are matched against
+ *  another and real code is "folded" away.
  * ================================================================ */
 
 typedef struct {
@@ -664,6 +722,10 @@ typedef struct {
     double  fval64;
 } FoldSlot;
 extern FoldSlot fold_p, fold_a, fold_b;
+
+static inline void fold_reset(void) {
+    fold_p.valid = fold_a.valid = fold_b.valid = 0;
+}
 
 /* ================================================================
  *  Emit Helpers
@@ -707,13 +769,21 @@ static inline void emit_i64_const(int64_t v) {
     fold_b.buf_end = CODE->len;
     fold_b.ival64 = v;
 }
+/* An i32 constant that takes no part in constant folding. */
+static inline void emit_i32_raw(int32_t v) {
+    buf_byte(CODE, OP_I32_CONST); buf_sleb(CODE, v);
+}
 static inline void emit_call(int func_idx) {
     buf_byte(CODE, OP_CALL);
     FuncCtx *f = &func_bufs[cur_func];
     if (f->ncall_fixups >= CW_MAX_FIXUPS) { error_at("too many call sites"); return; }
     else f->call_fixups[f->ncall_fixups++] = f->code.len;
     buf_uleb(CODE, func_idx);
-    if (func_idx < IMP_COUNT) imp_used[func_idx] = 1;
+    if (func_idx < IMP_COUNT) { if (!cw_no_side_effects) imp_used[func_idx] = 1; }
+    else if (cur_func < MAX_FUNCS && func_idx - IMP_COUNT < MAX_FUNCS) {
+        int g = func_idx - IMP_COUNT;
+        cw_callgraph[cur_func][g >> 3] |= (uint8_t)(1 << (g & 7));
+    }
 }
 static inline void emit_global_get(int idx) {
     buf_byte(CODE, OP_GLOBAL_GET); buf_uleb(CODE, idx);
@@ -730,17 +800,37 @@ static inline void emit_local_set(int idx) {
 static inline void emit_local_tee(int idx) {
     buf_byte(CODE, OP_LOCAL_TEE); buf_uleb(CODE, idx);
 }
-static inline void emit_i32_load(int offset) {
-    buf_byte(CODE, OP_I32_LOAD); buf_uleb(CODE, 2); buf_uleb(CODE, offset);
-}
 static inline void emit_i32_store(int offset) {
     buf_byte(CODE, OP_I32_STORE); buf_uleb(CODE, 2); buf_uleb(CODE, offset);
 }
-static inline void emit_f32_load(int offset) {
-    buf_byte(CODE, OP_F32_LOAD); buf_uleb(CODE, 2); buf_uleb(CODE, offset);
+/* Load / store a value of C type `ct` at [address on the stack] + offset.
+ * Pointers, and anything else that is not a char / 64-bit / float type,
+ * are 4-byte i32. */
+static inline void emit_load(CType ct, int offset) {
+    int op, al;
+    if (ct == CT_LONG_LONG || ct == CT_ULONG_LONG) { op = OP_I64_LOAD; al = 3; }
+    else if (ct == CT_DOUBLE) { op = OP_F64_LOAD; al = 3; }
+    else if (ct == CT_FLOAT)  { op = OP_F32_LOAD; al = 2; }
+    else if (ct == CT_CHAR)   { op = OP_I32_LOAD8_S; al = 0; }
+    else if (ct == CT_UCHAR)  { op = OP_I32_LOAD8_U; al = 0; }
+    else { op = OP_I32_LOAD; al = 2; }
+    buf_byte(CODE, op); buf_uleb(CODE, al); buf_uleb(CODE, offset);
 }
-static inline void emit_f32_store(int offset) {
-    buf_byte(CODE, OP_F32_STORE); buf_uleb(CODE, 2); buf_uleb(CODE, offset);
+static inline void emit_store(CType ct, int offset) {
+    int op, al;
+    if (ct == CT_LONG_LONG || ct == CT_ULONG_LONG) { op = OP_I64_STORE; al = 3; }
+    else if (ct == CT_DOUBLE) { op = OP_F64_STORE; al = 3; }
+    else if (ct == CT_FLOAT)  { op = OP_F32_STORE; al = 2; }
+    else if (ct == CT_CHAR || ct == CT_UCHAR) { op = OP_I32_STORE8; al = 0; }
+    else { op = OP_I32_STORE; al = 2; }
+    buf_byte(CODE, op); buf_uleb(CODE, al); buf_uleb(CODE, offset);
+}
+/* memory.fill: [dest, byte, count] -> []   memory.copy: [dest, src, count] -> [] */
+static inline void emit_memory_fill(void) {
+    buf_byte(CODE, 0xFC); buf_uleb(CODE, 0x0B); buf_byte(CODE, 0x00);
+}
+static inline void emit_memory_copy(void) {
+    buf_byte(CODE, 0xFC); buf_uleb(CODE, 0x0A); buf_byte(CODE, 0x00); buf_byte(CODE, 0x00);
 }
 static inline void emit_block(void)  { buf_byte(CODE, OP_BLOCK); buf_byte(CODE, WASM_VOID); block_depth++; }
 static inline void emit_loop(void)   { buf_byte(CODE, OP_LOOP);  buf_byte(CODE, WASM_VOID); block_depth++; }
@@ -754,7 +844,9 @@ static inline void emit_end(void)    { buf_byte(CODE, OP_END); block_depth--; }
 static inline void emit_br(int d)    { buf_byte(CODE, OP_BR); buf_uleb(CODE, d); }
 static inline void emit_br_if(int d) { buf_byte(CODE, OP_BR_IF); buf_uleb(CODE, d); }
 static inline void emit_drop(void)   { buf_byte(CODE, OP_DROP); }
-static inline void emit_return(void) { buf_byte(CODE, OP_RETURN); }
+/* Every `return` goes through here: the assembler restores the stack
+ * pointer in front of each one in a function with a stack frame. */
+static inline void emit_return(void) { cw_add_ret_site(); buf_byte(CODE, OP_RETURN); }
 
 /* Narrow the i32 on top of stack to 8 bits. unsigned char: zero-extend
  * (x & 0xFF). signed char: sign-extend the low byte ((x<<24)>>24) — the
@@ -805,12 +897,14 @@ static inline void emit_coerce_f32(CType from) {
 /* Coerce top of wasm stack to f64 */
 static inline void emit_promote_f64(CType from) {
     if (from == CT_FLOAT) emit_op(OP_F64_PROMOTE_F32);
-    else if (from == CT_INT || from == CT_CHAR) emit_op(OP_F64_CONVERT_I32_S);
+    else if (from == CT_INT || from == CT_CHAR || from == CT_CONST_STR) emit_op(OP_F64_CONVERT_I32_S);
     else if (from == CT_UCHAR || from == CT_UINT) emit_op(OP_F64_CONVERT_I32_U);
     else if (from == CT_LONG_LONG) emit_op(OP_F64_CONVERT_I64_S);
     else if (from == CT_ULONG_LONG) emit_op(OP_F64_CONVERT_I64_U);
 }
-/* General coerce between any two types */
+/* Emit the conversion between two scalar types. This is the raw emitter:
+ * the parser calls cw_coerce() (expr.c), which also folds constants and
+ * rejects void and struct operands. */
 static inline void emit_coerce(CType from, CType to) {
     if (from == to) return;
     if (to == CT_UCHAR) {
@@ -839,7 +933,7 @@ static inline void emit_coerce(CType from, CType to) {
         else if (from == CT_FLOAT) emit_op(OP_I64_TRUNC_F32_U);
         else if (from == CT_DOUBLE) emit_op(OP_I64_TRUNC_F64_U);
         /* CT_LONG_LONG → already i64, same bit pattern */
-    } else if (to == CT_INT) {
+    } else if (to == CT_INT || to == CT_CONST_STR) {
         emit_coerce_i32(from);
     } else if (to == CT_LONG_LONG) {
         emit_coerce_i64(from);
@@ -862,8 +956,10 @@ int type_is_scalar(TypeInfo t);
 int type_is_struct(TypeInfo t);
 int type_is_struct_ptr(TypeInfo t);
 CType type_base_ctype(TypeInfo t);
+CType type_value_ctype(TypeInfo t);   /* the type's value on the wasm stack */
 int type_element_size(TypeInfo t);
 int type_sizeof(TypeInfo t);
+int type_alignof(TypeInfo t);
 TypeInfo type_deref(TypeInfo t);
 int type_compatible(TypeInfo a, TypeInfo b);
 
@@ -873,57 +969,64 @@ int type_compatible(TypeInfo a, TypeInfo b);
 
 /* lexer.c */
 void lex_init(void);
+void lex_reset(void);                 /* drop every pending input; free owned text */
 int next_token(void);
-int peek_token(void);
+const char *cw_prev_sval(void);       /* text of the token before the current one */
 void expect(int t);
 int accept(int t);
 const char *tok_name(int t);
 void synchronize(int stop_at_semi, int stop_at_brace, int stop_at_rparen);
-
-typedef struct {
-    char *saved_source;
-    int saved_src_pos, saved_src_len, saved_line_num;
-    int saved_tok, saved_tok_ival;
-    int64_t saved_tok_i64;
-    int saved_tok_int_is_64;
-    int saved_tok_int_unsigned;
-    float saved_tok_fval;
-    double saved_tok_dval;
-    char saved_tok_sval[1024];
-    int saved_tok_slen;
-    int saved_peek_valid, saved_peek_tok, saved_peek_ival;
-    int64_t saved_peek_i64;
-    int saved_peek_int_is_64;
-    int saved_peek_int_unsigned;
-    float saved_peek_fval;
-    double saved_peek_dval;
-    char saved_peek_sval[1024];
-    int saved_peek_slen;
-    int saved_macro_depth;
-} LexerSave;
-
-void lexer_save(LexerSave *s);
-void lexer_restore(LexerSave *s);
+int cw_input_push_include(char *data, int len, char *path);  /* takes ownership of both */
+int cw_input_include_depth(void);
+void cw_scan_addr_taken(const char *text, int len);
+int cw_addr_taken(const char *name);
 
 /* preproc.c */
 void preproc_init(void);
 int preproc_line(void);  /* handle # directives, returns 1 if consumed */
 int preproc_skipping(void);  /* returns 1 if inside #if 0 / #ifdef skip block */
-void preproc_check_include_boundary(void);  /* restore line/file after leaving #include'd header */
 void register_api_imports(void);
+void set_macro_val(Symbol *s, const char *value);
 
 /* type.c */
-CType parse_type_spec(void);
+CType parse_type_spec(void);       /* base type and qualifiers; does not take '*' */
+int parse_ptr_stars(int *last_const);  /* '*' and qualifiers; returns the count */
+TypeInfo parse_type_name(void);    /* type-spec plus '*'s: casts and sizeof(type) */
+TypeInfo type_from_spec(CType base);   /* TypeInfo for what parse_type_spec returned */
 int is_type_keyword(int t);
+void type_init(void);
+
+/* A compile-time constant: the result of cw_parse_const(). */
+typedef struct {
+    CType ct;        /* CT_INT, CT_UINT, CT_LONG_LONG, CT_ULONG_LONG, CT_FLOAT, CT_DOUBLE */
+    int64_t i;       /* integer types (CT_INT / CT_UINT: the 32-bit value, sign- or zero-extended) */
+    double f;        /* CT_FLOAT / CT_DOUBLE */
+} ConstVal;
 
 /* expr.c */
+void expr_init(void);
 CType expr(void);
 CType assignment_expr(void);
+void cw_coerce(CType from, CType to);     /* convert the value on the stack */
+void cw_emit_truthy(CType t);             /* value -> i32 that is non-zero iff it is */
+void cw_discard(CType t);                 /* drop an expression's value */
+TypeInfo cw_expr_type(void);              /* full type of the last expression */
+int cw_last_expr_is_const_zero(void);
+/* Parse an assignment-expression that must be a constant; the value is
+ * converted to `want` (CT_VOID: keep the expression's own type). */
+int cw_parse_const(ConstVal *out, CType want);
+int cw_parse_const_int(const char *what, int64_t *out);
+void cw_emit_sym_addr(Symbol *s);         /* push the address of a memory-backed variable */
+void cw_code_swapped(void);               /* call when a function's code Buf is swapped or rewound */
+void cw_code_delete(int pos, int n, int fx_mark);   /* remove n bytes of code at pos */
+int cw_tail_const(int start, CType t, ConstVal *out);  /* is the code since `start` one constant? */
+void cw_emit_zero(CType t);               /* push the zero of a type */
 
 /* stmt.c */
 void parse_top_level(void);
 void parse_block(void);
 void parse_stmt(void);
+void stmt_init(void);
 
 /* assemble.c */
 Buf assemble_to_buf(void);

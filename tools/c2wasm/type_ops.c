@@ -55,8 +55,8 @@ TypeInfo type_array(TypeInfo base, int size) {
         error_at("type nesting too deep");
         return base;
     }
-    if (size <= 0) {
-        error_at("array size must be positive");
+    if (size <= 0 || size > CW_MAX_OBJECT) {
+        error_at("array size must be positive and not too large");
         size = 1;  /* Fallback */
     }
     /* Shift existing levels up */
@@ -112,11 +112,32 @@ CType type_base_ctype(TypeInfo t) {
     return t.base;
 }
 
+/* The C type of a value of this type on the wasm stack: pointers and
+ * arrays are an address (i32), a struct value is its address, tagged
+ * CT_STRUCT so it cannot be mistaken for a number. */
+CType type_value_ctype(TypeInfo t) {
+    if (t.depth > 0) return CT_INT;
+    return t.base;
+}
+
+/* Alignment of an object of this type: its scalar element's size, at most 8.
+ * Structs are aligned to 4 (see struct_add_field). */
+int type_alignof(TypeInfo t) {
+    for (int i = 0; i < t.depth; i++)
+        if (t.kinds[i] == TYPE_POINTER) return 4;
+    switch (t.base) {
+    case CT_CHAR: case CT_UCHAR: case CT_VOID: return 1;
+    case CT_LONG_LONG: case CT_ULONG_LONG: case CT_DOUBLE: return 8;
+    default: return 4;
+    }
+}
+
 /* Get the size of the element type (for pointer/array element access) */
 int type_element_size(TypeInfo t) {
     if (t.depth == 0) {
         /* Scalar type */
         switch (t.base) {
+        case CT_VOID:           /* void * arithmetic steps by 1, as in GNU C */
         case CT_CHAR:
         case CT_UCHAR: return 1;
         case CT_INT:
@@ -150,9 +171,9 @@ int type_sizeof(TypeInfo t) {
     }
     if (t.kinds[0] == TYPE_ARRAY) {
         int elem = type_element_size(t);
-        if (elem > 0 && t.sizes[0] > INT_MAX / elem) {
+        if (elem > 0 && t.sizes[0] > CW_MAX_OBJECT / elem) {
             error_at("array type too large");
-            return INT_MAX;
+            return CW_MAX_OBJECT;
         }
         return t.sizes[0] * elem;
     }
@@ -243,6 +264,10 @@ int struct_add_field(int sid, const char *name, TypeInfo t) {
         falign = (fsize >= 4) ? 4 : (fsize >= 2 ? 2 : 1);
     }
     int off = (st->size + (falign - 1)) & ~(falign - 1);
+    if (fsize < 0 || fsize > CW_MAX_OBJECT || off > CW_MAX_OBJECT - fsize) {
+        error_at("struct type too large");
+        return -1;
+    }
     StructField *f = &st->fields[st->nfields++];
     snprintf(f->name, sizeof(f->name), "%s", name);
     f->type = t;

@@ -3,37 +3,262 @@
  */
 #include "c2wasm.h"
 
-static int peek_tok;
-static int peek_valid;
-static int peek_ival;
-static int64_t peek_i64;
-static int peek_int_is_64;
-static int peek_int_unsigned;
-static float peek_fval;
-static double peek_dval;
-static char peek_sval[1024];
-static int peek_slen;
+/* Token text lives in two buffers used alternately, so the text of the
+ * previous token (cw_prev_sval) is still there after one next_token():
+ * that is all the lookahead the parser needs to tell `name(` from `name`
+ * without copying every identifier. In the firmware build they are on the
+ * heap for the duration of a compile. */
+#ifdef C2WASM_EMBEDDED
+static char *sval_buf_a, *sval_buf_b;
+static char sval_none[1];
+char *tok_sval = sval_none;
+#else
+static char sval_buf_a[TOK_SVAL_MAX], sval_buf_b[TOK_SVAL_MAX];
+char *tok_sval = sval_buf_a;
+#endif
 
-/* Macro expansion depth guard (prevents mutual recursion) */
-#define MAX_MACRO_DEPTH 16
-static int macro_depth;
+const char *cw_prev_sval(void) {
+    return tok_sval == sval_buf_a ? sval_buf_b : sval_buf_a;
+}
+
 static int predefined_counter;
 static char predefined_date[16];
 static char predefined_time[16];
 
-/* Guard to prevent macro expansion during lexer save/restore (e.g., switch pre-scan) */
-static int lexer_save_active = 0;
+/* ---- Input stack -------------------------------------------------------
+ *
+ * `source` / `src_pos` / `src_len` describe the text being read: the source
+ * file, an #include'd file, or the replacement text of a macro. Entering an
+ * include or expanding a macro pushes the text being read and switches to
+ * the new one; reaching its end pops back. Nothing is copied or spliced, so
+ * a token can never be glued together from two inputs.
+ *
+ * The macro frames on the stack are exactly the macros being expanded, and
+ * a macro is not expanded again inside its own expansion (C11 6.10.3.4p2):
+ * `#define STEP (STEP + 1)` leaves the inner STEP as an identifier. */
+
+typedef struct {
+    char *src;          /* the suspended (outer) text */
+    int pos, len;
+    int line;           /* outer line/file, restored when an include ends */
+    char *file;
+    char *macro;        /* text of the macro being expanded; NULL for an include */
+    char *owned_text;   /* include: the file's contents (freed on pop) */
+    char *owned_file;   /* include: its path (freed on pop) */
+} InputFrame;
+
+static InputFrame in_stk[CW_MAX_INPUT_DEPTH];
+static int in_sp;
+static int n_includes;      /* include frames on the stack */
+static int n_expansions;    /* macro expansions so far in this compile */
+
+static void input_pop(void) {
+    InputFrame *f = &in_stk[--in_sp];
+    source = f->src;
+    src_pos = f->pos;
+    src_len = f->len;
+    if (!f->macro) {
+        line_num = f->line;
+        src_file = f->file;
+        cw_free(f->owned_text);
+        cw_free(f->owned_file);
+        n_includes--;
+    }
+}
+
+/* Leave every input that has been read to its end. */
+static void input_pop_done(void) {
+    while (in_sp > 0 && src_pos >= src_len) input_pop();
+}
+
+static int input_in_macro(void) {
+    return in_sp > 0 && in_stk[in_sp - 1].macro != NULL;
+}
+
+static int macro_is_active(const Symbol *mac) {
+    for (int i = 0; i < in_sp; i++)
+        if (in_stk[i].macro && in_stk[i].macro == mac->macro_val) return 1;
+    return 0;
+}
+
+static InputFrame *input_push(void) {
+    InputFrame *f = &in_stk[in_sp++];
+    f->src = source;
+    f->pos = src_pos;
+    f->len = src_len;
+    f->line = line_num;
+    f->file = src_file;
+    f->macro = NULL;
+    f->owned_text = NULL;
+    f->owned_file = NULL;
+    return f;
+}
+
+int cw_input_include_depth(void) { return n_includes; }
+
+/* Start reading an #include'd file. Takes ownership of data and path. */
+int cw_input_push_include(char *data, int len, char *path) {
+    if (in_sp >= CW_MAX_INPUT_DEPTH) return 0;
+    InputFrame *f = input_push();
+    f->owned_text = data;
+    f->owned_file = path;
+    source = data;
+    src_pos = 0;
+    src_len = len;
+    line_num = 1;
+    src_file = path;
+    n_includes++;
+    return 1;
+}
+
+static char *addr_names;      /* NUL-separated list (see cw_scan_addr_taken) */
+static int addr_names_len, addr_names_cap;
+
+/* Back to the outermost text (the source file), freeing included files. */
+void lex_reset(void) {
+    while (in_sp > 0) {
+        /* an error may have stopped the compile mid-include: do not let
+         * input_pop() resurrect a file name that is about to be freed */
+        input_pop();
+    }
+    n_includes = 0;
+    cw_free(addr_names);
+    addr_names = NULL;
+    addr_names_len = addr_names_cap = 0;
+#ifdef C2WASM_EMBEDDED
+    cw_free(sval_buf_a); sval_buf_a = NULL;
+    cw_free(sval_buf_b); sval_buf_b = NULL;
+    tok_sval = sval_none;
+#endif
+}
+
+/* ---- Names whose address may be taken ----------------------------------
+ *
+ * A scalar local normally lives in a wasm local, which has no address. One
+ * that has `&name` applied to it must live in memory from its declaration
+ * on, so the compiler needs to know before it compiles the first use. The
+ * text of each input is scanned for a unary '&' followed by a name when it
+ * is loaded; a local or parameter with such a name gets a memory slot. The
+ * scan is deliberately crude (it ignores scopes and #if): a false positive
+ * only costs a little speed. */
+
+
+int cw_addr_taken(const char *name) {
+    int n = (int)strlen(name);
+    for (int i = 0; i < addr_names_len; ) {
+        int l = (int)strlen(addr_names + i);
+        if (l == n && memcmp(addr_names + i, name, n) == 0) return 1;
+        i += l + 1;
+    }
+    return 0;
+}
+
+static void addr_name_add(const char *p, int n) {
+    if (n <= 0 || n > CW_MAX_IDENT) return;
+    char tmp[CW_MAX_IDENT + 1];
+    memcpy(tmp, p, n); tmp[n] = 0;
+    if (cw_addr_taken(tmp)) return;
+    if (addr_names_len + n + 1 > addr_names_cap) {
+        int ncap = addr_names_cap ? addr_names_cap * 2 : 64;
+        while (ncap < addr_names_len + n + 1) ncap *= 2;
+        addr_names = (char *)cw_realloc(addr_names, ncap);
+        addr_names_cap = ncap;
+    }
+    memcpy(addr_names + addr_names_len, tmp, n + 1);
+    addr_names_len += n + 1;
+}
+
+void cw_scan_addr_taken(const char *s, int n) {
+    /* prev: what the last token was. 'v' = something a binary operator can
+     * follow (name, number, literal, ']'); ')' is kept apart because
+     * `(int *)&x` and `(a) & x` look the same here; 0 = anything else. */
+    int prev = 0;
+    int i = 0;
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { i++; continue; }
+        if (c == '/' && i + 1 < n && s[i + 1] == '/') {
+            while (i < n && s[i] != '\n') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && s[i + 1] == '*') {
+            i += 2;
+            while (i < n && !(s[i] == '*' && i + 1 < n && s[i + 1] == '/')) i++;
+            i += 2;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            int q = c;
+            i++;
+            while (i < n && s[i] != q && s[i] != '\n') {
+                if (s[i] == '\\' && i + 1 < n) i++;
+                i++;
+            }
+            if (i < n && s[i] == q) i++;
+            prev = 'v';
+            continue;
+        }
+        if (cw_is_ident_char(c)) {
+            int st = i;
+            while (i < n && cw_is_ident_char((unsigned char)s[i])) i++;
+            int l = i - st;
+            /* after these keywords an '&' is the unary operator */
+            if ((l == 6 && (!memcmp(s + st, "return", 6) || !memcmp(s + st, "sizeof", 6))) ||
+                (l == 4 && (!memcmp(s + st, "case", 4) || !memcmp(s + st, "else", 4))) ||
+                (l == 2 && !memcmp(s + st, "do", 2)))
+                prev = 0;
+            else
+                prev = 'v';
+            continue;
+        }
+        if (c == '&') {
+            if (i + 1 < n && (s[i + 1] == '&' || s[i + 1] == '=')) { i += 2; prev = 0; continue; }
+            i++;
+            if (prev != 'v') {
+                int j = i;
+                while (j < n && (s[j] == ' ' || s[j] == '\t' || s[j] == '\r' ||
+                                 s[j] == '\n' || s[j] == '(')) j++;
+                if (j < n && cw_is_ident_start((unsigned char)s[j])) {
+                    int st = j;
+                    while (j < n && cw_is_ident_char((unsigned char)s[j])) j++;
+                    int e = j;
+                    while (j < n && (s[j] == ' ' || s[j] == '\t')) j++;
+                    /* &a[i], &s.f, &p->f and &f() do not take a's address */
+                    int postfix = j < n && (s[j] == '[' || s[j] == '.' || s[j] == '(' ||
+                                            (s[j] == '-' && j + 1 < n && s[j + 1] == '>'));
+                    if (!postfix) addr_name_add(s + st, e - st);
+                }
+            }
+            prev = 0;
+            continue;
+        }
+        prev = (c == ']') ? 'v' : (c == ')') ? ')' : 0;
+        i++;
+    }
+}
 
 void lex_init(void) {
-    peek_valid = 0;
     tok = 0;
     tok_ival = 0;
     tok_i64 = 0;
     tok_int_is_64 = 0;
     tok_int_unsigned = 0;
-    macro_depth = 0;
-    lexer_save_active = 0;
+#ifdef C2WASM_EMBEDDED
+    if (!sval_buf_a) sval_buf_a = (char *)cw_calloc(TOK_SVAL_MAX, 1);
+    if (!sval_buf_b) sval_buf_b = (char *)cw_calloc(TOK_SVAL_MAX, 1);
+#endif
+    tok_sval = sval_buf_a;
+    sval_buf_a[0] = 0;
+    sval_buf_b[0] = 0;
+    tok_slen = 0;
+    in_sp = 0;
+    n_includes = 0;
+    n_expansions = 0;
     predefined_counter = 0;
+    cw_free(addr_names);
+    addr_names = NULL;
+    addr_names_len = addr_names_cap = 0;
+    if (source) cw_scan_addr_taken(source, src_len);
 
     time_t now = time(NULL);
     struct tm *tmv = localtime(&now);
@@ -86,8 +311,8 @@ static int emit_predefined_macro_token(void) {
     if (strcmp(tok_sval, "__FILE__") == 0) {
         const char *f = src_file ? src_file : "<input>";
         tok_slen = (int)strlen(f);
-        if (tok_slen > (int)sizeof(tok_sval) - 1)
-            tok_slen = (int)sizeof(tok_sval) - 1;
+        if (tok_slen > TOK_SVAL_MAX - 1)
+            tok_slen = TOK_SVAL_MAX - 1;
         memcpy(tok_sval, f, tok_slen);
         tok_sval[tok_slen] = 0;
         return TOK_STR_LIT;
@@ -123,8 +348,9 @@ static int peek_ch(void) {
 }
 
 static void skip_ws(void) {
-    while (src_pos < src_len) {
-        preproc_check_include_boundary();
+    for (;;) {
+        input_pop_done();
+        if (src_pos >= src_len) break;
         int c = ch();
         if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { advance(); continue; }
         /* // comment */
@@ -148,8 +374,8 @@ static void skip_ws(void) {
     }
 }
 
-static int is_ident_start(int c) { return isalpha(c) || c == '_'; }
-static int is_ident_char(int c) { return isalnum(c) || c == '_'; }
+#define is_ident_start cw_is_ident_start
+#define is_ident_char  cw_is_ident_char
 
 struct kw { const char *name; int tok; };
 static struct kw keywords[] = {
@@ -338,8 +564,11 @@ static int parse_escape_sequence(void) {
     }
 }
 
-static void append_string_segment(int *len, int max_len) {
-    while (src_pos < src_len && ch() != '"' && ch() != '\n' && *len < max_len - 1) {
+/* Append one "..." segment (the opening quote is consumed, the closing one
+ * is not). Returns 0 when the literal does not fit in the token buffer. */
+static int append_string_segment(int *len, int max_len) {
+    while (src_pos < src_len && ch() != '"' && ch() != '\n') {
+        if (*len >= max_len - 1) return 0;
         if (ch() == '\\') {
             advance();
             tok_sval[(*len)++] = (char)parse_escape_sequence();
@@ -347,16 +576,26 @@ static void append_string_segment(int *len, int max_len) {
             tok_sval[(*len)++] = advance();
         }
     }
+    return 1;
+}
+
+/* After "too long": skip the rest of the segment and its closing quote, so
+ * the tail of the literal is not parsed as code. */
+static void skip_string_rest(void) {
+    while (src_pos < src_len && ch() != '"' && ch() != '\n') {
+        if (ch() == '\\') advance();
+        if (src_pos < src_len && ch() != '\n') advance();
+    }
+    if (src_pos < src_len && ch() == '"') advance();
 }
 
 static int lex_raw(void) {
+restart:
     tok_int_is_64 = 0;
     tok_int_unsigned = 0;
     tok_i64 = 0;
 
-    preproc_check_include_boundary();
     skip_ws();
-    preproc_check_include_boundary();
     if (src_pos >= src_len) return TOK_EOF;
 
     /* When inside #if 0 / #ifdef skip, only process # directives */
@@ -369,6 +608,13 @@ static int lex_raw(void) {
 
     /* Preprocessor directive */
     if (ch() == '#') {
+        if (input_in_macro()) {
+            /* '#' in replacement text is never a directive (and # / ## are
+             * function-like-macro operators, which are not supported) */
+            advance();
+            error_at("'#' is not allowed in a macro body");
+            goto restart;
+        }
         if (preproc_line()) return TOK_PP_DONE;
         /* If preproc didn't consume, treat # as unexpected */
         advance();
@@ -381,9 +627,16 @@ static int lex_raw(void) {
     /* Identifiers and keywords */
     if (is_ident_start(c)) {
         int len = 0;
-        while (src_pos < src_len && is_ident_char(ch()) && len < 1023)
-            tok_sval[len++] = advance();
+        int total = 0;
+        while (src_pos < src_len && is_ident_char(ch())) {
+            int ic = advance();
+            if (len < CW_MAX_IDENT) tok_sval[len++] = (char)ic;
+            total++;
+        }
         tok_sval[len] = 0;
+        if (total > CW_MAX_IDENT)
+            error_fmt("identifier too long (%d characters, the limit is %d): %s...",
+                      total, CW_MAX_IDENT, tok_sval);
 
         int kw = lookup_keyword(tok_sval);
         if (kw >= 0) return kw;
@@ -391,32 +644,24 @@ static int lex_raw(void) {
         int predef = emit_predefined_macro_token();
         if (predef) return predef;
 
-        /* Check for macro expansion (with depth limit to prevent mutual recursion,
-         * and disabled during lexer save/restore to prevent use-after-free) */
+        /* Macro expansion: read the replacement text next. A macro that is
+         * already being expanded stays an identifier. */
         Symbol *mac = find_sym_kind(tok_sval, SYM_DEFINE);
-        if (mac && macro_depth < MAX_MACRO_DEPTH && !lexer_save_active) {
-            /* Push macro value back into source for re-lexing */
-            int vlen = HAS_MACRO_VAL(mac) ? (int)strlen(mac->macro_val) : 0;
-            if (vlen > 0) {
-                int remain = src_len - src_pos;
-                char *new_src = cw_malloc(src_pos + vlen + remain + 1);
-                memcpy(new_src, source, src_pos);
-                memcpy(new_src + src_pos, mac->macro_val, vlen);
-                memcpy(new_src + src_pos + vlen, source + src_pos, remain);
-                new_src[src_pos + vlen + remain] = 0;
-                cw_free(source);
-                source = new_src;
-                src_len = src_pos + vlen + remain;
-                macro_depth++;
-                int result = lex_raw();
-                macro_depth--;
-                return result;
+        if (mac && !macro_is_active(mac)) {
+            if (++n_expansions > CW_MAX_MACRO_EXPANSIONS)
+                cw_fatal("%s:%d: error: too many macro expansions (at '%s')\n",
+                         src_file ? src_file : "<input>", line_num, tok_sval);
+            if (HAS_MACRO_VAL(mac)) {
+                if (in_sp >= CW_MAX_INPUT_DEPTH)
+                    cw_fatal("%s:%d: error: macros nested too deeply (at '%s')\n",
+                             src_file ? src_file : "<input>", line_num, tok_sval);
+                InputFrame *f = input_push();
+                f->macro = mac->macro_val;
+                source = mac->macro_val;
+                src_pos = 0;
+                src_len = (int)strlen(mac->macro_val);
             }
-            /* Empty macro — skip it and get the next token iteratively */
-            macro_depth++;
-            int result = lex_raw();
-            macro_depth--;
-            return result;
+            goto restart;   /* empty macro: just continue with what follows */
         }
 
         return TOK_NAME;
@@ -535,11 +780,16 @@ static int lex_raw(void) {
     if (c == '"') {
         advance();
         int len = 0;
-        const int MAX_STRLEN = sizeof(tok_sval) - 2; /* Reserve 1 for null, 1 for safety margin */
-        append_string_segment(&len, MAX_STRLEN);
-        if (ch() == '"') advance();
-        else if (len >= MAX_STRLEN) error_at("string literal too long (max 1022 characters)");
-        else error_at("unterminated string literal");
+        const int MAX_STRLEN = TOK_SVAL_MAX - 2; /* Reserve 1 for null, 1 for safety margin */
+        int fits = append_string_segment(&len, MAX_STRLEN);
+        if (!fits) {
+            error_fmt("string literal too long (the limit is %d characters)", MAX_STRLEN - 1);
+            skip_string_rest();
+        } else if (ch() == '"') {
+            advance();
+        } else {
+            error_at("unterminated string literal");
+        }
         tok_sval[len] = 0;
         tok_slen = len;
 
@@ -548,12 +798,19 @@ static int lex_raw(void) {
             skip_ws();
             if (ch() != '"') break;
             advance();
-            append_string_segment(&len, MAX_STRLEN);
-            if (len >= MAX_STRLEN) {
-                error_at("string literal too long after concatenation (max 1022 characters)");
+            if (!append_string_segment(&len, MAX_STRLEN)) {
+                if (fits)
+                    error_fmt("string literal too long (the limit is %d characters)", MAX_STRLEN - 1);
+                fits = 0;
+                skip_string_rest();
+                continue;
+            }
+            if (ch() == '"') {
+                advance();
+            } else {
+                error_at("unterminated string literal");
                 break;
             }
-            if (ch() == '"') advance();
         }
         tok_sval[len] = 0;
         tok_slen = len;
@@ -663,7 +920,7 @@ static int lex_raw(void) {
             nc == '=' || nc == '<' || nc == '>' || nc == '!' || nc == '&' ||
             nc == '|' || nc == '^' || nc == '~' || nc == '?' || nc == ':' ||
             nc == ',' || nc == '.' || nc == '[' || nc == ']' || nc == '%')
-            return lex_raw();
+            goto restart;
         advance();
         error_fmt("unexpected character '%c' (0x%02x)", nc, nc);
     }
@@ -671,58 +928,12 @@ static int lex_raw(void) {
 }
 
 int next_token(void) {
-    if (peek_valid) {
-        tok = peek_tok;
-        tok_ival = peek_ival;
-        tok_i64 = peek_i64;
-        tok_int_is_64 = peek_int_is_64;
-        tok_int_unsigned = peek_int_unsigned;
-        tok_fval = peek_fval;
-        tok_dval = peek_dval;
-        memcpy(tok_sval, peek_sval, sizeof(tok_sval));
-        tok_slen = peek_slen;
-        peek_valid = 0;
-        return tok;
-    }
+    /* write the new token's text into the other buffer */
+    tok_sval = (tok_sval == sval_buf_a) ? sval_buf_b : sval_buf_a;
     do {
         tok = lex_raw();
     } while (tok == TOK_PP_DONE);
     return tok;
-}
-
-int peek_token(void) {
-    if (peek_valid) return peek_tok;
-    /* Save current state */
-    int save_tok = tok, save_ival = tok_ival;
-    int64_t save_i64 = tok_i64;
-    int save_int_is_64 = tok_int_is_64;
-    int save_int_unsigned = tok_int_unsigned;
-    float save_fval = tok_fval;
-    double save_dval = tok_dval;
-    char save_sval[1024]; int save_slen = tok_slen;
-    memcpy(save_sval, tok_sval, sizeof(save_sval));
-
-    do {
-        peek_tok = lex_raw();
-    } while (peek_tok == TOK_PP_DONE);
-    peek_ival = tok_ival;
-    peek_i64 = tok_i64;
-    peek_int_is_64 = tok_int_is_64;
-    peek_int_unsigned = tok_int_unsigned;
-    peek_fval = tok_fval;
-    peek_dval = tok_dval;
-    memcpy(peek_sval, tok_sval, sizeof(peek_sval));
-    peek_slen = tok_slen;
-    peek_valid = 1;
-
-    /* Restore current state */
-    tok = save_tok; tok_ival = save_ival; tok_i64 = save_i64;
-    tok_int_is_64 = save_int_is_64; tok_int_unsigned = save_int_unsigned;
-    tok_fval = save_fval; tok_dval = save_dval;
-    memcpy(tok_sval, save_sval, sizeof(tok_sval));
-    tok_slen = save_slen;
-
-    return peek_tok;
 }
 
 void expect(int t) {
@@ -753,66 +964,6 @@ void synchronize(int stop_at_semi, int stop_at_brace, int stop_at_rparen) {
         }
         next_token();
     }
-}
-
-/* ---- Lexer save/restore for pre-scan ---- */
-
-void lexer_save(LexerSave *s) {
-    s->saved_source = cw_malloc(src_len + 1);
-    memcpy(s->saved_source, source, src_len + 1);
-    s->saved_src_pos = src_pos;
-    s->saved_src_len = src_len;
-    s->saved_line_num = line_num;
-    s->saved_tok = tok;
-    s->saved_tok_ival = tok_ival;
-    s->saved_tok_i64 = tok_i64;
-    s->saved_tok_int_is_64 = tok_int_is_64;
-    s->saved_tok_int_unsigned = tok_int_unsigned;
-    s->saved_tok_fval = tok_fval;
-    s->saved_tok_dval = tok_dval;
-    memcpy(s->saved_tok_sval, tok_sval, sizeof(tok_sval));
-    s->saved_tok_slen = tok_slen;
-    s->saved_peek_valid = peek_valid;
-    s->saved_peek_tok = peek_tok;
-    s->saved_peek_ival = peek_ival;
-    s->saved_peek_i64 = peek_i64;
-    s->saved_peek_int_is_64 = peek_int_is_64;
-    s->saved_peek_int_unsigned = peek_int_unsigned;
-    s->saved_peek_fval = peek_fval;
-    s->saved_peek_dval = peek_dval;
-    memcpy(s->saved_peek_sval, peek_sval, sizeof(peek_sval));
-    s->saved_peek_slen = peek_slen;
-    s->saved_macro_depth = macro_depth;
-    lexer_save_active = 1;
-}
-
-void lexer_restore(LexerSave *s) {
-    cw_free(source);
-    source = s->saved_source;
-    src_pos = s->saved_src_pos;
-    src_len = s->saved_src_len;
-    line_num = s->saved_line_num;
-    tok = s->saved_tok;
-    tok_ival = s->saved_tok_ival;
-    tok_i64 = s->saved_tok_i64;
-    tok_int_is_64 = s->saved_tok_int_is_64;
-    tok_int_unsigned = s->saved_tok_int_unsigned;
-    tok_fval = s->saved_tok_fval;
-    tok_dval = s->saved_tok_dval;
-    memcpy(tok_sval, s->saved_tok_sval, sizeof(tok_sval));
-    tok_slen = s->saved_tok_slen;
-    peek_valid = s->saved_peek_valid;
-    peek_tok = s->saved_peek_tok;
-    peek_ival = s->saved_peek_ival;
-    peek_i64 = s->saved_peek_i64;
-    peek_int_is_64 = s->saved_peek_int_is_64;
-    peek_int_unsigned = s->saved_peek_int_unsigned;
-    peek_fval = s->saved_peek_fval;
-    peek_dval = s->saved_peek_dval;
-    memcpy(peek_sval, s->saved_peek_sval, sizeof(peek_sval));
-    peek_slen = s->saved_peek_slen;
-    macro_depth = s->saved_macro_depth;
-    lexer_save_active = 0;
 }
 
 const char *tok_name(int t) {

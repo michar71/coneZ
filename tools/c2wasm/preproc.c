@@ -10,10 +10,9 @@
  */
 #include "c2wasm.h"
 
-/* In single-TU embedded builds these are already defined in lexer.c */
-#ifndef C2WASM_EMBEDDED
-static int is_ident_char(int c) { return isalnum(c) || c == '_'; }
-static int is_ident_start(int c) { return isalpha(c) || c == '_'; }
+#ifndef is_ident_char
+#define is_ident_start cw_is_ident_start
+#define is_ident_char  cw_is_ident_char
 #endif
 
 #define MAX_IFDEF_DEPTH 32
@@ -24,45 +23,15 @@ static int ifdef_depth;
 static int ifdef_overflow;  /* excess nesting beyond MAX_IFDEF_DEPTH */
 
 static int api_registered;
-static int pp_macro_eval_depth;
 static int pp_predefined_counter;
-
-/* ---- Include file/line tracking ---- */
-#define MAX_INCLUDE_DEPTH 8
-
-typedef struct {
-    int restore_line;   /* line_num to restore when header ends */
-    char *restore_file; /* src_file to restore (not owned — points to original) */
-    int end_pos;        /* src_pos at which header content ends */
-} IncludeFrame;
-
-static IncludeFrame include_stk[MAX_INCLUDE_DEPTH];
-static int include_sp;
-/* Heap-allocated src_file strings for include frames (freed on pop) */
-static char *include_file_strs[MAX_INCLUDE_DEPTH];
+static int pp_depth;        /* recursion depth of the #if evaluator */
 
 void preproc_init(void) {
     ifdef_depth = 0;
     ifdef_overflow = 0;
     api_registered = 0;
-    pp_macro_eval_depth = 0;
     pp_predefined_counter = 0;
-    /* Free any leftover include file strings from a previous error */
-    for (int i = 0; i < include_sp; i++) {
-        cw_free(include_file_strs[i]);
-        include_file_strs[i] = NULL;
-    }
-    include_sp = 0;
-}
-
-void preproc_check_include_boundary(void) {
-    while (include_sp > 0 && src_pos >= include_stk[include_sp - 1].end_pos) {
-        include_sp--;
-        line_num = include_stk[include_sp].restore_line;
-        src_file = include_stk[include_sp].restore_file;
-        cw_free(include_file_strs[include_sp]);
-        include_file_strs[include_sp] = NULL;
-    }
+    pp_depth = 0;
 }
 
 int preproc_skipping(void) {
@@ -70,6 +39,17 @@ int preproc_skipping(void) {
     for (int i = 0; i < ifdef_depth; i++)
         if (ifdef_skip[i]) return 1;
     return 0;
+}
+
+/* Store a macro's replacement text (heap copy; NULL for an empty one). */
+void set_macro_val(Symbol *s, const char *value) {
+    cw_free(s->macro_val);
+    s->macro_val = NULL;
+    if (value && value[0]) {
+        size_t len = strlen(value);
+        s->macro_val = (char *)cw_malloc(len + 1);
+        memcpy(s->macro_val, value, len + 1);
+    }
 }
 
 /* C name → import ID mapping for conez_api.h functions */
@@ -153,7 +133,7 @@ static const ApiFunc api_funcs[] = {
     {"wait_pps",        IMP_WAIT_PPS,        CT_INT,   1, {CT_INT}},
     {"wait_param",      IMP_WAIT_PARAM,      CT_INT,   4, {CT_INT,CT_INT,CT_INT,CT_INT}},
     {"cue_playing",     IMP_CUE_PLAYING,     CT_INT,   0, {}},
-    {"cue_elapsed",     IMP_CUE_ELAPSED,     CT_INT,   0, {}},
+    {"cue_elapsed",     IMP_CUE_ELAPSED,     CT_LONG_LONG, 0, {}},
     {"get_bat_voltage", IMP_GET_BAT_VOLTAGE, CT_FLOAT, 0, {}},
     {"get_solar_voltage",IMP_GET_SOLAR_VOLTAGE,CT_FLOAT,0, {}},
     {"get_sunrise",     IMP_GET_SUNRISE,     CT_INT,   0, {}},
@@ -228,16 +208,19 @@ void register_api_imports(void) {
     api_registered = 1;
 
     for (const ApiFunc *a = api_funcs; a->c_name; a++) {
-        Symbol *s = add_sym(a->c_name, SYM_IMPORT, a->ret_type);
+        Symbol *s = add_sym_static(a->c_name, SYM_IMPORT, a->ret_type);
         s->imp_id = a->imp_id;
         s->param_count = a->nparam;
         for (int i = 0; i < a->nparam; i++)
             s->param_types[i] = a->params[i];
         s->scope = 0;
+        /* the allocator returns void *: `p = malloc(n)` needs no cast */
+        if (a->imp_id == IMP_MALLOC || a->imp_id == IMP_CALLOC || a->imp_id == IMP_REALLOC)
+            s->type_info = type_pointer(type_base(CT_VOID));
     }
 
     /* Register host_printf as a known import (used by printf builtin) */
-    Symbol *hp = add_sym("host_printf", SYM_IMPORT, CT_INT);
+    Symbol *hp = add_sym_static("host_printf", SYM_IMPORT, CT_INT);
     hp->imp_id = IMP_HOST_PRINTF;
     hp->param_count = 2;
     hp->param_types[0] = CT_INT;
@@ -249,37 +232,106 @@ static void skip_to_eol(void) {
         src_pos++;
 }
 
+/* A backslash that ends the line (before "\n" or "\r\n")? Returns the
+ * number of characters to skip, 0 if it is not a continuation. */
+static int pp_continuation(void) {
+    if (src_pos >= src_len || source[src_pos] != '\\') return 0;
+    if (src_pos + 1 < src_len && source[src_pos + 1] == '\n') return 2;
+    if (src_pos + 2 < src_len && source[src_pos + 1] == '\r' && source[src_pos + 2] == '\n') return 3;
+    return 0;
+}
+
+/* Skip blanks, comments and line continuations inside a directive line.
+ * A block comment may run over several lines; a // comment ends the
+ * directive (src_pos is left at its newline). */
+static void pp_skip_ws(void) {
+    for (;;) {
+        if (src_pos >= src_len) return;
+        char c = source[src_pos];
+        if (c == ' ' || c == '\t' || c == '\r') { src_pos++; continue; }
+        int cont = pp_continuation();
+        if (cont) { src_pos += cont; line_num++; continue; }
+        if (c == '/' && src_pos + 1 < src_len && source[src_pos + 1] == '/') {
+            skip_to_eol();
+            return;
+        }
+        if (c == '/' && src_pos + 1 < src_len && source[src_pos + 1] == '*') {
+            src_pos += 2;
+            int found = 0;
+            while (src_pos < src_len) {
+                if (source[src_pos] == '*' && src_pos + 1 < src_len && source[src_pos + 1] == '/') {
+                    src_pos += 2; found = 1; break;
+                }
+                if (source[src_pos] == '\n') line_num++;
+                src_pos++;
+            }
+            if (!found) error_at("unterminated block comment");
+            continue;
+        }
+        return;
+    }
+}
+
 static void read_pp_word(char *buf, int max) {
     int i = 0;
-    while (src_pos < src_len && (source[src_pos] == ' ' || source[src_pos] == '\t'))
-        src_pos++;
-    while (src_pos < src_len && is_ident_char(source[src_pos]) && i < max - 1)
+    pp_skip_ws();
+    while (src_pos < src_len && is_ident_char((unsigned char)source[src_pos]) && i < max - 1)
         buf[i++] = source[src_pos++];
     buf[i] = 0;
 }
 
-static void read_pp_value(char *buf, int max) {
-    int i = 0;
-    while (src_pos < src_len && (source[src_pos] == ' ' || source[src_pos] == '\t'))
-        src_pos++;
-    for (;;) {
-        while (src_pos < src_len && source[src_pos] != '\n' && i < max - 1)
-            buf[i++] = source[src_pos++];
-        /* Check for line continuation: backslash before newline */
-        if (i > 0 && buf[i-1] == '\\' && src_pos < src_len && source[src_pos] == '\n') {
-            i--;  /* remove backslash */
-            src_pos++;  /* skip newline */
-            line_num++;
-            /* Skip leading whitespace on continuation line */
+/* Read a directive's identifier operand. An over-long name is an error
+ * (the lexer rejects it too), never a silently shortened one. */
+static void read_pp_name(char *buf) {
+    read_pp_word(buf, CW_MAX_IDENT + 1);
+    if (src_pos < src_len && is_ident_char((unsigned char)source[src_pos])) {
+        error_fmt("identifier too long (the limit is %d): %s...", CW_MAX_IDENT, buf);
+        while (src_pos < src_len && is_ident_char((unsigned char)source[src_pos])) src_pos++;
+    }
+}
+
+/* Read the rest of the directive line as text: comments are removed (a
+ * block comment becomes one space), continuation lines are joined, string
+ * and character literals are copied untouched, and leading / trailing
+ * blanks are dropped. Returns a heap string; the caller frees it. */
+static char *read_pp_value(void) {
+    Buf b; buf_init(&b);
+    pp_skip_ws();
+    while (src_pos < src_len && source[src_pos] != '\n') {
+        char c = source[src_pos];
+        int cont = pp_continuation();
+        if (cont) {
+            src_pos += cont; line_num++;
             while (src_pos < src_len && (source[src_pos] == ' ' || source[src_pos] == '\t'))
                 src_pos++;
             continue;
         }
-        break;
+        if (c == '"' || c == '\'') {
+            char q = c;
+            buf_byte(&b, (uint8_t)c); src_pos++;
+            while (src_pos < src_len && source[src_pos] != '\n' && source[src_pos] != q) {
+                if (source[src_pos] == '\\' && src_pos + 1 < src_len && source[src_pos + 1] != '\n')
+                    buf_byte(&b, (uint8_t)source[src_pos++]);
+                buf_byte(&b, (uint8_t)source[src_pos++]);
+            }
+            if (src_pos < src_len && source[src_pos] == q) { buf_byte(&b, (uint8_t)q); src_pos++; }
+            continue;
+        }
+        if (c == '/' && src_pos + 1 < src_len &&
+            (source[src_pos + 1] == '/' || source[src_pos + 1] == '*')) {
+            int before = src_pos;
+            pp_skip_ws();                     /* consumes the comment */
+            if (src_pos > before && src_pos < src_len && source[src_pos] != '\n')
+                buf_byte(&b, ' ');
+            continue;
+        }
+        if (c == '\r') { src_pos++; continue; }
+        buf_byte(&b, (uint8_t)c);
+        src_pos++;
     }
-    /* Trim trailing whitespace */
-    while (i > 0 && (buf[i-1] == ' ' || buf[i-1] == '\t')) i--;
-    buf[i] = 0;
+    while (b.len > 0 && (b.data[b.len - 1] == ' ' || b.data[b.len - 1] == '\t')) b.len--;
+    buf_byte(&b, 0);
+    return (char *)b.data;
 }
 
 /* ================================================================
@@ -290,11 +342,6 @@ static void read_pp_value(char *buf, int max) {
  *  Unary: ! ~ - +, defined(), integer literals, macro expansion.
  *  Undefined identifiers evaluate to 0 (per C standard).
  * ================================================================ */
-
-static void pp_skip_ws(void) {
-    while (src_pos < src_len && (source[src_pos] == ' ' || source[src_pos] == '\t'))
-        src_pos++;
-}
 
 typedef struct {
     uint64_t bits;
@@ -389,14 +436,12 @@ static long long pp_parse_char_escape(void) {
 
 static PPVal pp_eval_text_expr(const char *text) {
     if (!text) return pp_make_u(0, 0);
-    if (pp_macro_eval_depth >= 16) return pp_make_u(0, 0);
 
     char *saved_source = source;
     int saved_src_len = src_len;
     int saved_src_pos = src_pos;
     int saved_line_num = line_num;
 
-    pp_macro_eval_depth++;
     source = (char *)text;
     src_len = (int)strlen(text);
     src_pos = 0;
@@ -408,7 +453,6 @@ static PPVal pp_eval_text_expr(const char *text) {
     pp_skip_ws();
     if (src_pos < src_len)
         error_at("invalid #if expression");
-    pp_macro_eval_depth--;
 
     source = saved_source;
     src_len = saved_src_len;
@@ -447,6 +491,73 @@ static PPVal pp_parse_macro_value(const char *text) {
     return pp_make_u((uint64_t)uv, is_unsigned);
 }
 
+/* The evaluator is recursive (parentheses, unary operators, operands): a
+ * limit keeps a pathological #if from overflowing the C stack. */
+static int pp_enter(void) {
+    if (pp_depth >= CW_MAX_PP_DEPTH || cw_stack_tight(CW_STACK_RESERVE)) {
+        if (pp_depth < CW_MAX_PP_DEPTH) pp_depth = CW_MAX_PP_DEPTH;
+        if (pp_depth == CW_MAX_PP_DEPTH) error_at("#if expression nested too deeply");
+        pp_depth = CW_MAX_PP_DEPTH + 1;     /* report once */
+        skip_to_eol();
+        return 0;
+    }
+    pp_depth++;
+    return 1;
+}
+static void pp_leave(void) { if (pp_depth <= CW_MAX_PP_DEPTH) pp_depth--; }
+
+static PPVal pp_parse_macro_value(const char *text);
+
+/* An identifier in a #if expression. Returns 1 with its value in *out, or
+ * 0 with *mac set to a macro whose replacement text the caller evaluates.
+ * Out of line so that the name buffers are gone again before the evaluator
+ * recurses into that text. */
+static CW_NOINLINE int pp_ident(PPVal *out, Symbol **mac) {
+    char name[CW_MAX_IDENT + 1];
+    int ni = 0;
+    while (src_pos < src_len && is_ident_char((unsigned char)source[src_pos])) {
+        if (ni < CW_MAX_IDENT) name[ni++] = source[src_pos];
+        src_pos++;
+    }
+    name[ni] = 0;
+
+    if (strcmp(name, "defined") == 0) {
+        pp_skip_ws();
+        int has_paren = 0;
+        if (src_pos < src_len && source[src_pos] == '(') { has_paren = 1; src_pos++; }
+        read_pp_name(name);
+        if (!name[0])
+            error_at("expected identifier after defined");
+        if (has_paren) {
+            pp_skip_ws();
+            if (src_pos < src_len && source[src_pos] == ')') src_pos++;
+            else error_at("expected ')' after defined(identifier)");
+        }
+        *out = pp_make_u((find_sym_kind(name, SYM_DEFINE) != NULL) ? 1 : 0, 0);
+        return 1;
+    }
+
+    if (strcmp(name, "__LINE__") == 0)
+        *out = pp_make_u((uint64_t)line_num, 0);
+    else if (strcmp(name, "__COUNTER__") == 0)
+        *out = pp_make_u((uint64_t)pp_predefined_counter++, 0);
+    else if (strcmp(name, "__STDC__") == 0)
+        *out = pp_make_u(1, 0);
+    else if (strcmp(name, "__STDC_VERSION__") == 0)
+        *out = pp_make_u(199901, 0);
+    else if (strcmp(name, "__STDC_HOSTED__") == 0)
+        *out = pp_make_u(0, 0);
+    else {
+        Symbol *m = find_sym_kind(name, SYM_DEFINE);
+        if (m && HAS_MACRO_VAL(m) && !m->pp_active) {
+            *mac = m;
+            return 0;
+        }
+        *out = pp_make_u(0, 0);     /* undefined identifiers → 0 per C standard */
+    }
+    return 1;
+}
+
 static PPVal pp_primary(void) {
     pp_skip_ws();
     if (src_pos >= src_len || source[src_pos] == '\n') return pp_make_u(0, 0);
@@ -454,10 +565,13 @@ static PPVal pp_primary(void) {
     /* Parenthesized expression */
     if (source[src_pos] == '(') {
         src_pos++;
+        if (!pp_enter()) return pp_make_u(0, 0);
         PPVal val = pp_expr(0);
+        pp_leave();
         pp_skip_ws();
         if (src_pos < src_len && source[src_pos] == ')') src_pos++;
-        else error_at("expected ')' in #if expression");
+        else if (pp_depth <= CW_MAX_PP_DEPTH)       /* not after "nested too deeply" */
+            error_at("expected ')' in #if expression");
         return val;
     }
 
@@ -536,7 +650,7 @@ static PPVal pp_primary(void) {
             }
             src_pos++;
         }
-        if (src_pos < src_len && is_ident_start(source[src_pos]))
+        if (src_pos < src_len && is_ident_start((unsigned char)source[src_pos]))
             error_at("invalid integer suffix");
         unsigned long long uv = strtoull(nbuf, NULL, 0);
         int is_decimal = !(is_hex || is_octal);
@@ -546,44 +660,19 @@ static PPVal pp_primary(void) {
 
     /* Identifier: defined(), macro name, or unknown (→ 0) */
     if (isalpha((unsigned char)source[src_pos]) || source[src_pos] == '_') {
-        char name[64];
-        int ni = 0;
-        while (src_pos < src_len && is_ident_char(source[src_pos]) && ni < 63)
-            name[ni++] = source[src_pos++];
-        name[ni] = 0;
-
-        if (strcmp(name, "defined") == 0) {
-            pp_skip_ws();
-            int has_paren = 0;
-            if (src_pos < src_len && source[src_pos] == '(') { has_paren = 1; src_pos++; }
-            char dname[64];
-            read_pp_word(dname, sizeof(dname));
-            if (!dname[0])
-                error_at("expected identifier after defined");
-            if (has_paren) {
-                pp_skip_ws();
-                if (src_pos < src_len && source[src_pos] == ')') src_pos++;
-                else error_at("expected ')' after defined(identifier)");
-            }
-            return pp_make_u((find_sym_kind(dname, SYM_DEFINE) != NULL) ? 1 : 0, 0);
-        }
-
-        if (strcmp(name, "__LINE__") == 0)
-            return pp_make_u((uint64_t)line_num, 0);
-        if (strcmp(name, "__COUNTER__") == 0)
-            return pp_make_u((uint64_t)pp_predefined_counter++, 0);
-        if (strcmp(name, "__STDC__") == 0)
-            return pp_make_u(1, 0);
-        if (strcmp(name, "__STDC_VERSION__") == 0)
-            return pp_make_u(199901, 0);
-        if (strcmp(name, "__STDC_HOSTED__") == 0)
-            return pp_make_u(0, 0);
-
-        /* Macro expansion */
-        Symbol *mac = find_sym_kind(name, SYM_DEFINE);
-        if (mac && HAS_MACRO_VAL(mac))
-            return pp_parse_macro_value(mac->macro_val);
-        return pp_make_u(0, 0);  /* undefined identifiers → 0 per C standard */
+        PPVal v;
+        Symbol *mac = NULL;
+        if (pp_ident(&v, &mac)) return v;
+        /* A macro: its replacement text is an expression of its own. One
+         * that is already being evaluated is not expanded a second time
+         * (C's rule for a macro that names itself), which pp_ident() sees
+         * by the flag set here. */
+        if (!pp_enter()) return pp_make_u(0, 0);
+        mac->pp_active = 1;
+        v = pp_parse_macro_value(mac->macro_val);
+        mac->pp_active = 0;
+        pp_leave();
+        return v;
     }
 
     return pp_make_u(0, 0);
@@ -593,35 +682,19 @@ static PPVal pp_unary(void) {
     pp_skip_ws();
     if (src_pos >= src_len || source[src_pos] == '\n') return pp_make_u(0, 0);
 
-    if (source[src_pos] == '!') {
+    char op = source[src_pos];
+    if (op == '!' || op == '~' || op == '-' || op == '+') {
         src_pos++;
         pp_skip_ws();
         if (src_pos >= src_len || source[src_pos] == '\n' || source[src_pos] == ')')
             error_at("expected operand after unary operator");
-        return pp_make_u(!pp_truthy(pp_unary()), 0);
-    }
-    if (source[src_pos] == '~') {
-        src_pos++;
-        pp_skip_ws();
-        if (src_pos >= src_len || source[src_pos] == '\n' || source[src_pos] == ')')
-            error_at("expected operand after unary operator");
+        if (!pp_enter()) return pp_make_u(0, 0);
         PPVal v = pp_unary();
-        return pp_make_u(~pp_as_u(v), v.is_unsigned);
-    }
-    if (source[src_pos] == '-') {
-        src_pos++;
-        pp_skip_ws();
-        if (src_pos >= src_len || source[src_pos] == '\n' || source[src_pos] == ')')
-            error_at("expected operand after unary operator");
-        PPVal v = pp_unary();
-        return pp_make_u(0ULL - pp_as_u(v), v.is_unsigned);
-    }
-    if (source[src_pos] == '+') {
-        src_pos++;
-        pp_skip_ws();
-        if (src_pos >= src_len || source[src_pos] == '\n' || source[src_pos] == ')')
-            error_at("expected operand after unary operator");
-        return pp_unary();
+        pp_leave();
+        if (op == '!') return pp_make_u(!pp_truthy(v), 0);
+        if (op == '~') return pp_make_u(~pp_as_u(v), v.is_unsigned);
+        if (op == '-') return pp_make_u(0ULL - pp_as_u(v), v.is_unsigned);
+        return v;
     }
     return pp_primary();
 }
@@ -738,7 +811,9 @@ static PPVal pp_expr(int min_prec) {
         pp_skip_ws();
         if (src_pos >= src_len || source[src_pos] == '\n' || source[src_pos] == ')')
             error_at("expected operand after operator in #if expression");
+        if (!pp_enter()) break;
         PPVal right = pp_expr(prec + 1);
+        pp_leave();
         left = pp_apply(op, left, right);
     }
     return left;
@@ -746,6 +821,7 @@ static PPVal pp_expr(int min_prec) {
 
 /* Evaluate the rest of the current line as a #if expression */
 static PPVal pp_eval_if(void) {
+    pp_depth = 0;
     pp_skip_ws();
     if (src_pos >= src_len || source[src_pos] == '\n')
         error_at("missing #if expression");
@@ -756,13 +832,105 @@ static PPVal pp_eval_if(void) {
     return v;
 }
 
+/* #include. <name> is compiler-internal: <conez_api.h> registers the ConeZ
+ * host-API imports, and <stdint.h>, <stdbool.h> and every other
+ * angle-bracket header are ignored (their types are built in); no file is
+ * opened. "name" is a real user file: it is read and becomes the text being
+ * lexed until its end (see the input stack in lexer.c). */
+static CW_NOINLINE void pp_include(void) {
+    pp_skip_ws();
+    if (src_pos < src_len && source[src_pos] == '<') {
+        int st = ++src_pos;
+        while (src_pos < src_len && source[src_pos] != '>' && source[src_pos] != '\n') src_pos++;
+        if (src_pos - st == 11 && memcmp(source + st, "conez_api.h", 11) == 0)
+            register_api_imports();
+        skip_to_eol();
+        return;
+    }
+    if (src_pos >= src_len || source[src_pos] != '"') {
+        /* Malformed #include (no < or ") — just consume the line. */
+        skip_to_eol();
+        return;
+    }
+    int st = ++src_pos;
+    while (src_pos < src_len && source[src_pos] != '"' && source[src_pos] != '\n') src_pos++;
+    int fnl = src_pos - st;
+
+    /* The name is relative to the directory of the including file, or to
+     * the current directory if that is unknown. (Built on the heap: this
+     * can run at the bottom of the parser's recursion, where a path buffer
+     * on the stack is what the device has least of.) */
+    int dlen = 0;
+    if (src_file) {
+        const char *slash = strrchr(src_file, '/');
+        if (slash) dlen = (int)(slash - src_file + 1);
+    }
+    if (fnl <= 0 || fnl > 255 || dlen > 255) {
+        skip_to_eol();
+        error_at("#include: file name missing or too long");
+        return;
+    }
+    char *hfile = (char *)cw_malloc((size_t)(dlen + fnl + 1));
+    if (dlen) memcpy(hfile, src_file, (size_t)dlen);
+    memcpy(hfile + dlen, source + st, (size_t)fnl);
+    hfile[dlen + fnl] = 0;
+    skip_to_eol();  /* the including file continues after this line */
+
+    /* A file that includes itself, directly or through others, would never
+     * end: the depth limit catches it. */
+    if (cw_input_include_depth() >= CW_MAX_INCLUDE_DEPTH) {
+        error_fmt("#include nested too deeply (limit %d) at \"%s\": does a header include itself?",
+                  CW_MAX_INCLUDE_DEPTH, hfile + dlen);
+        cw_free(hfile);
+        return;
+    }
+    /* Opening and reading a file takes more stack than anything else the
+     * compiler does. */
+    if (cw_stack_tight(CW_STACK_RESERVE_INCLUDE)) {
+        error_fmt("#include \"%s\": not enough stack left at this nesting depth "
+                  "(move the #include out of the nested code)", hfile + dlen);
+        cw_free(hfile);
+        return;
+    }
+
+    FILE *hf = fopen(hfile, "rb");
+    if (!hf) {
+        error_fmt("cannot open header file '%s'", hfile);
+        cw_free(hfile);
+        return;
+    }
+    long hsz = -1;
+    if (fseek(hf, 0, SEEK_END) == 0) hsz = ftell(hf);
+    if (hsz < 0 || hsz > 0x100000 || fseek(hf, 0, SEEK_SET) != 0) {
+        fclose(hf);
+        error_fmt("cannot read header file '%s'", hfile);
+        cw_free(hfile);
+        return;
+    }
+    char *hdata = (char *)malloc((size_t)hsz + 2);
+    if (!hdata || (hsz > 0 && (long)fread(hdata, 1, (size_t)hsz, hf) != hsz)) {
+        fclose(hf);
+        free(hdata);
+        error_fmt("cannot read header file '%s'", hfile);
+        cw_free(hfile);
+        return;
+    }
+    fclose(hf);
+    /* Ensure trailing newline so the final line parses cleanly. */
+    hdata[hsz] = '\n';
+    hdata[hsz + 1] = 0;
+
+    cw_scan_addr_taken(hdata, (int)hsz);
+    if (!cw_input_push_include(hdata, (int)hsz + 1, hfile)) {
+        error_fmt("#include nested too deeply at \"%s\"", hfile + dlen);
+        free(hdata);
+        cw_free(hfile);
+    }
+}
+
 int preproc_line(void) {
     /* We're at '#', check if it's at the start of a logical line */
     src_pos++; /* skip '#' */
-
-    /* Skip whitespace after # */
-    while (src_pos < src_len && (source[src_pos] == ' ' || source[src_pos] == '\t'))
-        src_pos++;
 
     char directive[32];
     read_pp_word(directive, sizeof(directive));
@@ -820,177 +988,68 @@ int preproc_line(void) {
     }
 
     if (strcmp(directive, "include") == 0) {
-        /* Skip whitespace, read filename.
-         *
-         * Convention:
-         *   #include <name>   — compiler-internal. <conez_api.h> registers
-         *                       the ConeZ host-API imports; <stdint.h>,
-         *                       <stdbool.h>, and any other angle-bracket
-         *                       header are silently ignored (their types are
-         *                       built in / not needed). Never opens a file.
-         *   #include "name"   — a real user file: its contents are loaded
-         *                       from disk and spliced into the source.
-         */
-        while (src_pos < src_len && (source[src_pos] == ' ' || source[src_pos] == '\t'))
-            src_pos++;
-        if (source[src_pos] == '<') {
-            src_pos++;
-            char fname[128]; int i = 0;
-            while (src_pos < src_len && source[src_pos] != '>' &&
-                   source[src_pos] != '\n' && i < 127)
-                fname[i++] = source[src_pos++];
-            fname[i] = 0;
-            if (src_pos < src_len && source[src_pos] == '>') src_pos++;
-
-            if (strcmp(fname, "conez_api.h") == 0) {
-                register_api_imports();
-            }
-            /* stdint.h, stdbool.h, and every other <...> header are
-             * compiler-internal no-ops. */
-            skip_to_eol();
-            return 1;
-        }
-        if (source[src_pos] == '"') {
-            src_pos++;
-            char fname[128]; int i = 0;
-            while (src_pos < src_len && source[src_pos] != '"' && i < 127)
-                fname[i++] = source[src_pos++];
-            fname[i] = 0;
-            if (source[src_pos] == '"') src_pos++;
-
-            {
-                /* User header: load file and splice contents into source at
-                 * the current position (same technique as macro expansion).
-                 * Filename is resolved relative to the including source file's
-                 * directory, or the CWD if src_file is unknown. */
-                skip_to_eol();  /* advance past the directive first */
-
-                char path[512];
-                path[0] = 0;
-                if (src_file) {
-                    /* Find last '/' in src_file to get directory */
-                    const char *slash = strrchr(src_file, '/');
-                    if (slash) {
-                        int dlen = (int)(slash - src_file + 1);
-                        if (dlen >= (int)sizeof(path) - 1) dlen = (int)sizeof(path) - 1;
-                        memcpy(path, src_file, dlen);
-                        path[dlen] = 0;
-                    }
-                }
-                int plen = (int)strlen(path);
-                int fnl = (int)strlen(fname);
-                if (plen + fnl >= (int)sizeof(path) - 1) {
-                    error_fmt("include path too long: %s", fname);
-                    return 1;
-                }
-                memcpy(path + plen, fname, fnl + 1);
-
-                FILE *hf = fopen(path, "rb");
-                if (!hf) {
-                    error_fmt("cannot open header file '%s'", path);
-                    return 1;
-                }
-                fseek(hf, 0, SEEK_END);
-                long hsz = ftell(hf);
-                fseek(hf, 0, SEEK_SET);
-                if (hsz < 0) hsz = 0;
-                char *hdata = (char *)cw_malloc(hsz + 2);
-                if (!hdata) { fclose(hf); error_at("out of memory"); return 1; }
-                if (hsz > 0 && (long)fread(hdata, 1, hsz, hf) != hsz) {
-                    fclose(hf); cw_free(hdata);
-                    error_fmt("read error on header '%s'", path);
-                    return 1;
-                }
-                fclose(hf);
-                /* Ensure trailing newline so the final line parses cleanly. */
-                hdata[hsz] = '\n';
-                hdata[hsz + 1] = 0;
-                int hlen = (int)hsz + 1;
-
-                /* Splice: insert hdata at src_pos, keeping the rest of source after it. */
-                int remain = src_len - src_pos;
-                char *new_src = (char *)cw_malloc(src_pos + hlen + remain + 1);
-                if (!new_src) { cw_free(hdata); error_at("out of memory"); return 1; }
-                memcpy(new_src, source, src_pos);
-                memcpy(new_src + src_pos, hdata, hlen);
-                memcpy(new_src + src_pos + hlen, source + src_pos, remain);
-                new_src[src_pos + hlen + remain] = 0;
-                cw_free(hdata);
-                cw_free(source);
-                source = new_src;
-                src_len = src_pos + hlen + remain;
-
-                /* Push include frame for line/file tracking */
-                if (include_sp < MAX_INCLUDE_DEPTH) {
-                    /* Adjust end_pos of any existing frames that extend past
-                     * the insertion point (nested includes shift them). */
-                    for (int si = 0; si < include_sp; si++) {
-                        if (include_stk[si].end_pos > src_pos)
-                            include_stk[si].end_pos += hlen;
-                    }
-                    include_stk[include_sp].restore_line = line_num;
-                    include_stk[include_sp].restore_file = src_file;
-                    include_stk[include_sp].end_pos = src_pos + hlen;
-                    /* Allocate a copy for the header's filename */
-                    int pathlen = (int)strlen(path);
-                    char *hfile = (char *)cw_malloc(pathlen + 1);
-                    if (hfile) memcpy(hfile, path, pathlen + 1);
-                    include_file_strs[include_sp] = hfile;
-                    include_sp++;
-                    line_num = 1;
-                    src_file = hfile;
-                }
-
-                /* Leave src_pos where it is — the next character to lex is
-                 * now the first character of the header. */
-                return 1;
-            }
-        }
-        /* Malformed #include (no < or ") — just consume the line. */
-        skip_to_eol();
+        pp_include();
         return 1;
     }
 
     if (strcmp(directive, "define") == 0) {
-        char name[64];
-        read_pp_word(name, sizeof(name));
+        char name[CW_MAX_IDENT + 1];
+        read_pp_name(name);
+        if (!name[0]) {
+            error_at("#define needs a macro name");
+            skip_to_eol();
+            return 1;
+        }
         /* Check for function-like macro — skip if '(' follows immediately */
         if (src_pos < src_len && source[src_pos] == '(') {
             /* Function-like macro — skip the whole thing */
             skip_to_eol();
             return 1;
         }
-        char value[128];
-        read_pp_value(value, sizeof(value));
+        char *value = (char *)cw_hold(read_pp_value());
+        /* the replacement text may contain &name */
+        cw_scan_addr_taken(value, (int)strlen(value));
 
-        /* Check if already defined */
-        Symbol *existing = find_sym_kind(name, SYM_DEFINE);
-        if (existing) {
-            set_macro_val(existing, value);
-        } else {
-            Symbol *s = add_sym(name, SYM_DEFINE, CT_INT);
-            set_macro_val(s, value);
-            s->scope = 0;
+        Symbol *sym = find_sym_kind(name, SYM_DEFINE);
+        if (!sym) {
+            /* reuse the slot of an #undef'd macro before taking a new one */
+            for (int i = 0; i < nsym && !sym; i++)
+                if (syms[i].kind == SYM_DEAD) sym = &syms[i];
+            if (sym) {
+                sym->kind = SYM_DEFINE;
+                sym->name = (char *)cw_malloc(strlen(name) + 1);
+                strcpy(sym->name, name);
+                sym->name_owned = 1;
+            } else {
+                sym = add_sym(name, SYM_DEFINE, CT_INT);
+            }
+            sym->scope = 0;
         }
+        set_macro_val(sym, value);
+        cw_unhold(value);
+        cw_free(value);
         skip_to_eol();
         return 1;
     }
 
     if (strcmp(directive, "undef") == 0) {
-        char name[64];
-        read_pp_word(name, sizeof(name));
+        char name[CW_MAX_IDENT + 1];
+        read_pp_name(name);
         Symbol *existing = find_sym_kind(name, SYM_DEFINE);
         if (existing) {
-            /* Clear the name so it won't be found by find_sym_kind */
-            existing->name[0] = 0;
+            /* The slot stays where it is (the parser may hold pointers to
+             * its neighbours) and is reused by a later #define. */
+            cw_sym_release(existing);
+            existing->kind = SYM_DEAD;
+            existing->scope = 0;
         }
         skip_to_eol();
         return 1;
     }
 
     if (strcmp(directive, "ifdef") == 0) {
-        char name[64];
-        read_pp_word(name, sizeof(name));
+        char name[CW_MAX_IDENT + 1];
+        read_pp_name(name);
         int defined = (find_sym_kind(name, SYM_DEFINE) != NULL);
         if (ifdef_depth >= MAX_IFDEF_DEPTH) {
             error_at("#ifdef too deeply nested");
@@ -1006,8 +1065,8 @@ int preproc_line(void) {
     }
 
     if (strcmp(directive, "ifndef") == 0) {
-        char name[64];
-        read_pp_word(name, sizeof(name));
+        char name[CW_MAX_IDENT + 1];
+        read_pp_name(name);
         int defined = (find_sym_kind(name, SYM_DEFINE) != NULL);
         if (ifdef_depth >= MAX_IFDEF_DEPTH) {
             error_at("#ifndef too deeply nested");
@@ -1080,17 +1139,16 @@ int preproc_line(void) {
     }
 
     if (strcmp(directive, "error") == 0) {
-        char msg[256];
-        read_pp_value(msg, sizeof(msg));
-        error_fmt("#error %s", msg);
+        char *msg = read_pp_value();
+        error_fmt("#error %.200s", msg);
+        cw_free(msg);
         return 1;
     }
 
     if (strcmp(directive, "warning") == 0) {
-        char msg[256];
-        read_pp_value(msg, sizeof(msg));
-        cw_warn("%s:%d: warning: #warning %s\n",
-                src_file ? src_file : "<input>", line_num, msg);
+        char *msg = read_pp_value();
+        warn_fmt("#warning %.200s", msg);
+        cw_free(msg);
         return 1;
     }
 

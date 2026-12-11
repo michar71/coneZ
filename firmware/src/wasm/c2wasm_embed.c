@@ -15,8 +15,9 @@
 
 #define C2WASM_EMBEDDED
 
-// In embedded mode, symbol names are intentionally truncated to 32 bytes.
-// Suppress -Wformat-truncation which warns about this safe, intended behavior.
+// Diagnostics are formatted into fixed buffers and may be cut short there;
+// that is intended, so -Wformat-truncation (an error in the IDF build) is off
+// for the compiler sources.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat-truncation"
 

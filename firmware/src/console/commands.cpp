@@ -74,6 +74,7 @@ extern cw_diag_fn cw_on_error;
 extern cw_diag_fn cw_on_info;
 extern void *cw_cb_ctx;
 extern jmp_buf cw_bail;
+extern char *cw_stack_floor;
 
 typedef struct { uint8_t *data; int len, cap; } cw_Buf;
 cw_Buf c2wasm_compile_buffer(const char *src, int len, const char *filename);
@@ -3821,11 +3822,17 @@ int cmd_compile(int argc, char **argv)
         cw_on_info = cw_diag_cb;
         cw_cb_ctx = NULL;
 
+        // The parser is recursive and this task's stack is small. Tell the
+        // compiler where the stack ends: it then stops with an error at a
+        // nesting depth it cannot afford, instead of running off the end.
+        cw_stack_floor = (char *)pxTaskGetStackStart(NULL);
+
         cw_Buf result;
         cw_buf_init(&result);
         if (setjmp(cw_bail) == 0) {
             result = c2wasm_compile_buffer(src, slen, path);
         }
+        cw_stack_floor = NULL;
         free(src);
 
         if (result.len == 0) {

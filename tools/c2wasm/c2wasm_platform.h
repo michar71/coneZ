@@ -8,6 +8,7 @@
 #define C2WASM_PLATFORM_H
 
 #include <stddef.h>
+#include <stdarg.h>
 #include <setjmp.h>
 
 #ifdef C2WASM_EMBEDDED
@@ -35,6 +36,30 @@ __attribute__((noreturn))
 __declspec(noreturn)
 #endif
 void  cw_fatal(const char *fmt, ...);    /* calls on_error + longjmp */
+void  cw_vreport(int is_error, const char *file, int line, const char *fmt, va_list ap);
+
+/* Messages are queued during a compile and reported between top-level
+ * declarations (see c2wasm_platform.c). */
+void  cw_diag_begin(void);
+void  cw_diag_flush(void);
+void  cw_diag_end(void);
+extern jmp_buf cw_inner_bail;            /* cw_fatal() -> c2wasm_compile_buffer() */
+extern int cw_inner_armed;
+
+/* --- Stack guard ---
+ * The host may set cw_stack_floor to the lowest address of the stack the
+ * compiler runs on (the firmware does: the shell task has 8 KB). The
+ * parser's recursion points then stop with an error when fewer than `need`
+ * bytes are left, whatever mix of statements and expressions got them
+ * there. NULL (the default) means not known: only the nesting-depth limits
+ * apply. */
+extern char *cw_stack_floor;
+#if defined(__GNUC__) || defined(__clang__)
+#define cw_stack_tight(need) \
+    (cw_stack_floor && (char *)__builtin_frame_address(0) - cw_stack_floor < (need))
+#else
+#define cw_stack_tight(need) 0
+#endif
 
 /* --- Symbol prefixes to avoid link conflicts with bas2wasm --- */
 #define buf_init       cw_buf_init
@@ -73,10 +98,8 @@ void  cw_fatal(const char *fmt, ...);    /* calls on_error + longjmp */
 #define syms           cw_syms
 #define nsym           cw_nsym
 #define cur_scope      cw_cur_scope
-#define nglobals       cw_nglobals
 #define has_setup      cw_has_setup
 #define has_loop       cw_has_loop
-#define type_had_pointer   cw_type_had_pointer
 #define type_had_const     cw_type_had_const
 #define type_had_unsigned  cw_type_had_unsigned
 #define src_file       cw_src_file
@@ -110,6 +133,13 @@ static inline void *cw_calloc(size_t n, size_t sz) {
 #define cw_info(fmt, ...)   printf(fmt, ##__VA_ARGS__)
 #define cw_warn(fmt, ...)   fprintf(stderr, fmt, ##__VA_ARGS__)
 #define cw_fatal(fmt, ...)  do { fprintf(stderr, fmt, ##__VA_ARGS__); exit(1); } while(0)
+static inline void cw_vreport(int is_error, const char *file, int line, const char *fmt, va_list ap) {
+    fprintf(stderr, "%s:%d: %s: ", file, line, is_error ? "error" : "warning");
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+}
+#define cw_diag_flush()       ((void)0)
+#define cw_stack_tight(need)  0
 
 #endif /* C2WASM_EMBEDDED */
 

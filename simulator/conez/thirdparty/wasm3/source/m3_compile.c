@@ -231,7 +231,13 @@ void  TouchSlot  (IM3Compilation o, u16 i_slot)
 
 
 void  MarkSlotAllocated  (IM3Compilation o, u16 i_slot)
-{                                                                   d_m3Assert (o->m3Slots [i_slot] == 0); // shouldn't be already allocated
+{
+    // ConeZ: m3Slots has d_m3MaxFunctionSlots entries (128 on the device).
+    // Callers check the range and fail the compile; this keeps a missed
+    // check from becoming a write into the fields that follow the array.
+    if (i_slot >= d_m3MaxFunctionSlots)
+        return;
+                                                                    d_m3Assert (o->m3Slots [i_slot] == 0); // shouldn't be already allocated
     o->m3Slots [i_slot] = 1;
 
     o->slotMaxAllocatedIndexPlusOne = M3_MAX (o->slotMaxAllocatedIndexPlusOne, i_slot + 1);
@@ -299,19 +305,32 @@ M3Result  AllocateConstantSlots  (IM3Compilation o, u16 * o_slot, u8 i_type)
 
 // TOQUE: this usage count system could be eliminated. real world code doesn't frequently trigger it.  just copy to multiple
 // unique slots.
-M3Result  IncrementSlotUsageCount  (IM3Compilation o, u16 i_slot)
+M3Result  IncrementSlotUsageCount  (IM3Compilation o, u16 i_slot, u8 i_type)
 {                                                                                       d_m3Assert (i_slot < d_m3MaxFunctionSlots);
     M3Result result = m3Err_none;                                                       d_m3Assert (o->m3Slots [i_slot] > 0);
 
     // OPTZ (memory): 'm3Slots' could still be fused with 'typeStack' if 4 bits were used to indicate: [0,1,2,many]. The many-case
     // would scan 'wasmStack' to determine the actual usage count
-    if (o->m3Slots [i_slot] < 0xFF)
-    {
-        o->m3Slots [i_slot]++;
-    }
-    else result = "slot usage count overflow";
 
-    return result;
+    // ConeZ: DeallocateSlot() drops the count of every slot of the value, so
+    // every slot has to be counted here. Counting only the first one left
+    // the second half of an i64/f64 at 1 after two uses: the first Pop freed
+    // it (and the second wrapped it to 255), and a slot still holding a live
+    // value was handed out again.
+    u16 numSlots = GetTypeNumSlots (i_type);
+
+    for (u16 i = 0; i < numSlots; ++i)
+    {
+        _throwif (m3Err_functionStackOverflow, (u32) i_slot + i >= d_m3MaxFunctionSlots);
+
+        if (o->m3Slots [i_slot + i] < 0xFF)
+        {
+            o->m3Slots [i_slot + i]++;
+        }
+        else _throw ("slot usage count overflow");
+    }
+
+    _catch: return result;
 }
 
 
@@ -858,14 +877,14 @@ M3Result  FindReferencedLocalWithinCurrentBlock  (IM3Compilation o, u16 * o_pres
     {
         if (o->wasmStack [i] == i_localSlot)
         {
+            u8 type = GetStackTypeFromBottom (o, i);                        d_m3Assert (type != c_m3Type_none)
+
             if (* o_preservedSlotNumber == i_localSlot)
             {
-                u8 type = GetStackTypeFromBottom (o, i);                    d_m3Assert (type != c_m3Type_none)
-
 _               (AllocateSlots (o, o_preservedSlotNumber, type));
             }
             else
-_               (IncrementSlotUsageCount (o, * o_preservedSlotNumber));
+_               (IncrementSlotUsageCount (o, * o_preservedSlotNumber, type));
 
             o->wasmStack [i] = * o_preservedSlotNumber;
         }
@@ -990,6 +1009,13 @@ M3Result  ResolveBlockResults  (IM3Compilation o, IM3CompilationScope i_targetBl
         {
 _           (CopyStackTopToRegister (o, false));
             --endIndex;
+            // ConeZ: one value fewer is left for the slot copies below. Without
+            // this the copy started one stack entry too low: at the end of a
+            // block that entry is the result's own record (nothing emitted, so
+            // it went unnoticed), but on a branch out of a nested block it is
+            // an unrelated value, copied to "slot" d_m3Fp0SlotAlias (60002) --
+            // a write 240 KB past the value stack.
+            --numValues;
         }
 
         // TODO: tempslot affects maxStackSlots, so can grow unnecess each time.
@@ -1555,6 +1581,12 @@ _       (Pop (o));
     while (numRets--)
     {
         u8 type = GetFuncTypeResultType (i_type, i++);
+
+        // ConeZ: the result lands above every slot in use. In a function
+        // that is close to the slot limit that is past the end of m3Slots:
+        // refuse to compile it instead of marking a slot that is not there.
+        _throwif (m3Err_functionStackOverflow,
+                  (u32) topSlot + GetTypeNumSlots (type) > d_m3MaxFunctionSlots);
 
 _       (Push (o, type, topSlot));
         MarkSlotsAllocatedByType (o, topSlot, type);

@@ -18,16 +18,21 @@ C modules (Option 1 — c2wasm, no external dependencies):
 
   c2wasm is a self-contained C-to-WASM compiler that requires only libc.
   It compiles a C subset (int/float/double/void/char/long long,
-  unsigned int/unsigned long long, const enforcement, arrays with
-  compound assignment, tag-based structs with '.'/'->' member access,
-  pointer dereference/increment/arithmetic, full control flow,
-  full operator precedence, printf, #include <conez_api.h> (angle =
-  compiler-internal) plus #include "user_header.h" for real files
-  spliced relative to the source, #define with
-  line continuation, #ifdef, #if with full constant expressions,
-  file I/O, WASM-native and host-imported math) directly to WASM.
-  Useful when clang/LLVM is unavailable. See documentation/c2wasm.txt
-  for the full language reference and limitations.
+  unsigned int/unsigned long long, const enforcement, static locals,
+  arrays with initializers and compound assignment, tag-based structs
+  with '.'/'->' member access and initializer lists, typed pointers
+  (pointer-to-pointer, arrays of pointers, casts, comparison,
+  arithmetic), address-of, recursion with per-call local arrays, full
+  control flow, full operator precedence, printf,
+  #include <conez_api.h> (angle = compiler-internal) plus
+  #include "user_header.h" for real files resolved relative to the
+  source, object-like #define with line continuation, #ifdef, #if with
+  full constant expressions, file I/O, WASM-native and host-imported
+  math) directly to WASM. No typedef, enum, union, function pointers,
+  function-like macros or struct assignment. Useful when clang/LLVM is
+  unavailable. See documentation/c2wasm.txt for the full language
+  reference, the memory layout of a compiled module and the limits
+  (which are lower when compiling on the device).
 
   Note: conez_api.h is intercepted to register host imports and is
   not parsed as a regular header, so its typedef'd names like
@@ -56,13 +61,30 @@ C modules (Option 2 — clang, full C with optimization):
   puts("text") and printf("\n") as putchar('\n'), emitting them as
   imports (env.puts, env.putchar). The hosts provide no such imports
   -- conez_api.h supplies puts and putchar as inline code -- so the
-  module fails to load, typically reported as "no entry point". If the
+  module fails to load: "wasm: cannot compile setup(): missing
+  imported function" (firmware before known-bugs #194 said "no entry
+  point"). If the
   file also calls puts() itself, the rewritten call lands on the inline
   puts() after the optimizer has specialised it, and can print the
   wrong text instead. Which calls get rewritten depends on the clang
   version and on the rest of the file, so a module can work one day and
   not the next. To check a module, list its imports: every one must be
   a ConeZ host function.
+
+  Function size on the device. The firmware's wasm3 gives one function
+  128 value slots (an int/float local or temporary takes one, a
+  double/long long two); the simulator and tools/fwhost allow about
+  thirty times that. A function that needs more is refused when the
+  module is started, whichever compiler built it:
+
+      wasm: cannot compile setup(): compiling function overran its
+      stack height limit
+
+  and nothing runs (if the function is not setup() or loop(), the same
+  error stops the program at the first call to it). Roughly 60 int
+  locals or 30 double locals in one function is the ceiling, less what
+  its deepest expression needs. Split the function. A module that runs
+  in the simulator can therefore still be refused by a cone.
 
     wasm-objdump -x module.wasm | grep 'env\.'
 

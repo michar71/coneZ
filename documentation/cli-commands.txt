@@ -263,6 +263,12 @@ compile {file.bas|file.c} [run]
   same name with a .wasm extension (e.g. /test.c → /test.wasm).
   Optionally pass "run" to auto-run the compiled WASM immediately.
   Requires INCLUDE_BASIC_COMPILER (.bas) or INCLUDE_C_COMPILER (.c).
+  The compilers run on the shell task and have smaller tables than
+  the desktop tools; a C program that is too large or too deeply
+  nested for the device gets an error naming the limit (see "Limits"
+  and "Compiling on the device" in c2wasm.txt). c2wasm prints the
+  messages for a function when it reaches the end of that function,
+  not line by line.
   Examples: compile /test.bas
             compile /test.bas run
             compile /demo.c
@@ -779,6 +785,11 @@ run {filename}
   interpreter task. Both tasks are unpinned (tskNO_AFFINITY) and run on
   whichever core has bandwidth. Only one script of each type can run at
   a time.
+  A .wasm whose setup() or loop() the interpreter cannot prepare does
+  not start: "wasm: cannot compile setup(): <reason>". The usual
+  reasons are a function too large for the device ("compiling function
+  overran its stack height limit") and an import the firmware does not
+  provide ("missing imported function"); see wasm-api.txt.
   Examples: run /test.bas
             run /rgb_cycle.wasm
 

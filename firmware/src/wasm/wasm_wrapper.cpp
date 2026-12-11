@@ -275,17 +275,31 @@ static void wasm_run(const char *path)
     IM3Function func_loop = NULL;
     IM3Function func_start = NULL;
 
-    m3_FindFunction(&func_setup, runtime, "setup");
-    m3_FindFunction(&func_loop,  runtime, "loop");
-    m3_FindFunction(&func_start, runtime, "_start");
+    // A function that is missing is normal (a program need not have both
+    // setup and loop). One that is there but cannot be compiled -- too large
+    // for the runtime's per-function limits, for one -- is an error to
+    // report: running loop() without its setup() would only look like a
+    // program that misbehaves.
+    bool entry_failed = false;
+    auto find_entry = [&](IM3Function *out, const char *name) {
+        M3Result r = m3_FindFunction(out, runtime, name);
+        if (r && r != m3Err_functionLookupFailed) {
+            printfnl(SOURCE_WASM, "wasm: cannot compile %s(): %s\n", name, r);
+            entry_failed = true;
+        }
+    };
+    find_entry(&func_setup, "setup");
+    find_entry(&func_loop,  "loop");
+    find_entry(&func_start, "_start");
 
     // If no entry point found, try "main"
-    if (!func_setup && !func_loop && !func_start) {
-        m3_FindFunction(&func_start, runtime, "main");
+    if (!entry_failed && !func_setup && !func_loop && !func_start) {
+        find_entry(&func_start, "main");
     }
 
-    if (!func_setup && !func_loop && !func_start) {
-        printfnl(SOURCE_WASM, "wasm: no entry point (setup/loop/_start/main)\n");
+    if (entry_failed || (!func_setup && !func_loop && !func_start)) {
+        if (!entry_failed)
+            printfnl(SOURCE_WASM, "wasm: no entry point (setup/loop/_start/main)\n");
         // prealloc flag in header tells Runtime_Release to skip freeing
         m3_FreeRuntime(runtime);
         m3_FreeEnvironment(env);
