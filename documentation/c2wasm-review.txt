@@ -50,7 +50,8 @@ and R121 are in the firmware and simulator code around the compiler.
 State after the first round of fixes (2026-12-10)
 -------------------------------------------------
 R1-R54, the critical and high findings, are FIXED: known-bugs #187-#194,
-with #195 listing what changed for existing programs. R55-R132 are OPEN.
+with #195 listing what changed for existing programs. R55-R132 were left
+OPEN in that round; for R55-R108 see "State after the second round" below.
 
 The compiler was largely rewritten to fix them (lexer input stack, symbol
 table, type representation, expression and statement parsers, frame
@@ -66,7 +67,8 @@ Fixed, but not by making the program behave as it does under clang:
   R33  `*q = *p` on structs is rejected (struct assignment is unsupported)
   R35  INT_MIN / -1 in a case label: "must be a constant expression"
   R54  a function over the device's 128-slot limit fails to load with a
-       message; the limit itself is unchanged
+       message; the limit itself is unchanged (since the second round the
+       compiler refuses such a function and the limit is 256 slots: R107)
 
 Every critical and high reproduction was re-run on the fixed compiler
 (normal build, sanitizer build and firmware configuration) and compared
@@ -75,35 +77,81 @@ the frame sizes of the rebuilt firmware and a desktop model of the call
 chain, R54 with a host build of the firmware runtime using the device's
 wasm3 limits. Nothing was run on a cone.
 
-OPEN entries whose reproduction no longer shows the defect. They were not
-looked at one by one: a re-run of all reproductions after the rewrite gave
-these results, and each needs its entry read against the new code (other
-forms of the same defect, the firmware configuration) before it is closed.
-  same output as clang:   R58 R66 R74 R75 R76 R79 R81 R82 R83 R84 R92 R97
-                          R99 R101 R102 R103 R104 R105 R108 (R108: an
-                          error naming the limit in the firmware
-                          configuration)
-  now rejected, as clang: R77 R80 R89 R90 R113 R122
-  now a clear error where the old compiler wrote wrong code (clang accepts
-  the program):           R57 R93
+State after the second round: the medium findings (2026-12-10)
+--------------------------------------------------------------
+R55-R108 are FIXED: known-bugs #196 (lexer and preprocessor), #197 (types),
+#198 (declarations, expressions, statements), #199 (the compiler as a
+library), #200 (the device's limits), with #201 listing what changed for
+existing programs. R109-R132, the low findings, are OPEN.
+
+About twenty of them needed no new code: the rewrite of the first round
+had closed them, and this round checked each one against its entry (all
+the forms it lists, the sanitizer build, the firmware configuration)
+instead of taking the re-run of one reproduction for it. They are the
+ones #198 names as "closed by the earlier rewrite", and R85 and R91. The
+lexer and the preprocessor were rewritten a second time for the rest of
+the R55-R72 group; the file:line of those entries describes neither
+version.
+
+Fixed, but not by making the program behave as it does under clang:
+  R57  a name longer than the limit (63; struct tags and fields 31) is an
+       error; clang has no such limit
+  R60  an unknown escape (\q) is a warning and stands for the character
+  R68  a function-like macro is an error: they are not supported
+  R74  const is checked for variables, parameters and the parts of a const
+       array or struct; a write through a pointer to const, or to one
+       const field, is still accepted
+  R87  the constants and the functions of conez_api.h are known; the
+       helpers the header implements in C for clang (strlen, memcpy,
+       snprintf, ...) are still not part of c2wasm, and its typedefs are
+       not either
+  R93  `struct P b = a;` and `*p = a` are errors: struct assignment is not
+       supported
+  R95  typedef, enum, union, extern, goto: errors that say so
+  R100 a function of the program's own replaces the built-in one of that
+       name. clang rejects the reproduction, but only because its header
+       declares trunc() with another type
+  R107 a function the device's wasm3 could not compile is a compile error,
+       and the device's limit is 128 entries instead of 64. The compiler's
+       number is an upper bound: right at the limit it can refuse a
+       function wasm3 would have taken
+
+How it was checked: every medium reproduction was run on the compiler of
+the first round and on the new one, in the normal build, the sanitizer
+build and the firmware configuration, and compared with clang on
+tools/fwhost/fwhost-dram; two independent reviewers wrote further programs
+for each entry of their half of the list (494 and 507 files) and those
+were compared the same way, old against new: nothing that agreed with
+clang stopped doing so, except where a new error is the fix; R107 was
+measured on builds of the firmware's wasm3 with the device's limits and
+with limits from 64 to 320; the out-of-memory paths (R70, R86) with
+a harness that fails each allocation in turn. `make test-emb` is new and
+keeps the firmware configuration under test. Nothing was run on a cone.
+
+Seen while checking, not in this list and not fixed:
+  - unary * on an integer (`*x` with int x) is accepted and reads memory
+  - a subscript may be a float (a[1.5]); a switch value may be a pointer
+  - `int g = "abc";` is accepted (the address is stored)
+  - an integer assigned to a pointer without a cast is an error only for a
+    plain variable (`p = 1234;`), not in an initializer (`int *q = 77;`),
+    nor for a field or an array element
+  - `&sqrtf` (the address of a built-in) is "undefined variable 'sqrtf'"
+  - tools/fwhost is built with UBSan, and wasm3's interpreter adds signed
+    32-bit integers in C: a module whose own arithmetic wraps stops the
+    runner there. On the device it wraps, as WASM says. A property of the
+    test rig; mentioned in tools/fwhost/README.txt
+
+Low findings whose reproduction no longer shows the defect (not looked at
+one by one; read the entry against the current code before closing it):
+  now rejected, as clang: R113 R122
 Partly dealt with, still OPEN:
-  R64  the switch pre-scan it describes no longer exists
-  R86  the fatal errors a program can cause by exceeding a limit (symbols,
-       functions, locals, nesting) no longer leak in the firmware
-       configuration (cw_hold, known-bugs #192); the out-of-memory paths
-       (R70) and the locals of the assemble step were not touched
-  R107 the loader now reports wasm3's error ("wasm: cannot compile
-       setup(): compiling function overran its stack height limit")
-       instead of "no entry point" (known-bugs #194), and the limit is
-       documented; the compiler still accepts such a function and the
-       device limit is unchanged
   R117 the memory-layout section of c2wasm.txt was rewritten for the new
        layout (global scalars are WASM globals again unless their address
        is taken; the unused per-variable globals are gone)
-  R128 the passages of c2wasm.txt and AGENTS.md that the rewrite touched
+  R128 the passages of c2wasm.txt and AGENTS.md that the rewrites touched
        were corrected (pointer support, float %, example sizes, test
-       counts, heap cost); the claim about conez_api.h helpers and macros
-       (NULL, true, false, strlen ...) was not
+       counts, heap cost, and now what conez_api.h provides: constants
+       yes, the C helpers no)
 The other documentation and test findings (R125-R127) were not revisited.
 
 
@@ -2346,7 +2394,7 @@ R54  HIGH  memory-safety  firmware/lib/wasm3/src/m3_compile.c:1560  [FIXED #194]
 MEDIUM
 ------
 
-R55  MEDIUM  miscompile  lexer.c:571  [OPEN]
+R55  MEDIUM  miscompile  lexer.c:571  [FIXED #196]
     Character literals with value 128..255 are positive although char is
     signed: c == '\xff' is false for a char that holds '\xff'
     Builds: both
@@ -2379,7 +2427,7 @@ R55  MEDIUM  miscompile  lexer.c:571  [OPEN]
             print_i32('\377' < 0);        /* 1  (c2wasm: 0) */
         }
 
-R56  MEDIUM  miscompile  lexer.c:518  [OPEN]
+R56  MEDIUM  miscompile  lexer.c:518  [FIXED #196]
     Floating literals are parsed with locale-dependent strtof/strtod: inside
     the Qt simulator under a comma-decimal locale every fractional literal
     loses its fraction
@@ -2410,7 +2458,7 @@ R56  MEDIUM  miscompile  lexer.c:518  [OPEN]
     locale), and call setlocale(LC_NUMERIC, "C") after constructing
     QApplication/QCoreApplication in the simulator.
 
-R57  MEDIUM  miscompile  type.c:84  [OPEN]
+R57  MEDIUM  miscompile  type.c:84  [FIXED #197]
     Identifiers are silently truncated (struct fields and tags at 31
     characters, other names at 63): two long names with a common prefix become
     the same object
@@ -2452,7 +2500,7 @@ R57  MEDIUM  miscompile  type.c:84  [OPEN]
             print_i32(p.coordinate_value_along_horizontal_axis_b);
         }
 
-R58  MEDIUM  rejects-valid  lexer.c:760  [OPEN]
+R58  MEDIUM  rejects-valid  lexer.c:760  [FIXED #198]
     The switch pre-scan runs the preprocessor for real and lexer_restore does
     not undo it: '#ifdef' right after 'switch (x) {' fails, __COUNTER__ is
     consumed twice, #warning prints twice
@@ -2492,7 +2540,7 @@ R58  MEDIUM  rejects-valid  lexer.c:760  [OPEN]
             }
         }
 
-R59  MEDIUM  miscompile  lexer.c:133  [OPEN]
+R59  MEDIUM  miscompile  lexer.c:133  [FIXED #196]
     Backslash-newline is only understood inside #define: a // comment ending
     in a backslash does not continue, and a continued expression or string is
     an error
@@ -2530,7 +2578,7 @@ R59  MEDIUM  miscompile  lexer.c:133  [OPEN]
             print_i32(a);
         }
 
-R60  MEDIUM  accepts-invalid  lexer.c:336  [OPEN]
+R60  MEDIUM  accepts-invalid  lexer.c:336  [FIXED #196]
     Unknown escape sequences are accepted silently: "\e" becomes 'e', "\u00b0"
     becomes the text u00b0, and a hex escape stops after two digits
     Builds: both
@@ -2567,7 +2615,7 @@ R60  MEDIUM  accepts-invalid  lexer.c:336  [OPEN]
             print_i32(s[1]);
         }
 
-R61  MEDIUM  accepts-invalid  lexer.c:529  [OPEN]
+R61  MEDIUM  accepts-invalid  lexer.c:529  [FIXED #196]
     An integer literal too large for any type is silently replaced by
     ULLONG_MAX
     Builds: both
@@ -2604,7 +2652,7 @@ R61  MEDIUM  accepts-invalid  lexer.c:529  [OPEN]
             print_i32(SAME);
         }
 
-R62  MEDIUM  rejects-valid  preproc.c:295  [OPEN]
+R62  MEDIUM  rejects-valid  preproc.c:295  [FIXED #196]
     CRLF source files: every #if is 'invalid #if expression' and #define line
     continuation breaks
     Builds: both
@@ -2632,7 +2680,7 @@ R62  MEDIUM  rejects-valid  preproc.c:295  [OPEN]
     optional CR, newline); simplest is to drop every CR that precedes LF when
     the source or a header is loaded.
 
-R63  MEDIUM  limit  lexer.c:342  [OPEN]
+R63  MEDIUM  limit  lexer.c:342  [FIXED #196]
     String length limit is off by one: the 'string literal too long' errors
     can never fire, an over-long literal is reported as unterminated, and
     after an over-long concatenation the rest of the string is tokenised as
@@ -2664,7 +2712,7 @@ R63  MEDIUM  limit  lexer.c:342  [OPEN]
     before returning; make the constant, the messages and the documentation
     agree.
 
-R64  MEDIUM  lifecycle  stmt.c:582  [OPEN]
+R64  MEDIUM  lifecycle  stmt.c:582  [FIXED #198]
     A fatal error during the switch pre-scan leaks the LexerSave block and a
     full copy of the source on every failed compile (embedded library)
     Builds: firmware configuration (C2WASM_EMBEDDED: firmware and simulator);
@@ -2694,7 +2742,7 @@ R64  MEDIUM  lifecycle  stmt.c:582  [OPEN]
     with cw_malloc) and free it and its saved_source in c2wasm_reset(); clear
     the pointer after a normal restore.
 
-R65  MEDIUM  diagnostic  lexer.c:409  [OPEN]
+R65  MEDIUM  diagnostic  lexer.c:409  [FIXED #196]
     Macro expansion inside an included header does not move the include
     frame's end: wrong line and file afterwards, later nested includes looked
     up in the wrong directory
@@ -2720,7 +2768,7 @@ R65  MEDIUM  diagnostic  lexer.c:409  [OPEN]
     Fix sketch: In the macro splice add vlen to end_pos of every include frame
     whose end_pos is greater than src_pos, as the include splice already does.
 
-R66  MEDIUM  rejects-valid  stmt.c:1073  [OPEN]
+R66  MEDIUM  rejects-valid  stmt.c:1073  [FIXED #198]
     Global const declarations other than one scalar literal are rejected or
     dropped (const arrays, const char *, several declarators, constant
     expressions)
@@ -2757,7 +2805,7 @@ R66  MEDIUM  rejects-valid  stmt.c:1073  [OPEN]
             msg = "hi\n"; printf("%s", msg);
         }
 
-R67  MEDIUM  rejects-valid  lexer.c:546  [OPEN]
+R67  MEDIUM  rejects-valid  lexer.c:546  [FIXED #196]
     Adjacent string literals are not concatenated when one comes from a macro
     or from __FILE__/__DATE__/__TIME__
     Builds: both
@@ -2784,7 +2832,7 @@ R67  MEDIUM  rejects-valid  lexer.c:546  [OPEN]
         #define NAME "cone"
         void setup(void) { printf("hello " NAME "\n"); }
 
-R68  MEDIUM  accepts-invalid  preproc.c:958  [OPEN]
+R68  MEDIUM  accepts-invalid  preproc.c:958  [FIXED #196]
     Function-like #define is silently discarded: no diagnostic at the
     definition, continuation lines leak into the program, a same-named
     function is called instead
@@ -2818,7 +2866,7 @@ R68  MEDIUM  accepts-invalid  preproc.c:958  [OPEN]
             print_i32(1);
         }
 
-R69  MEDIUM  miscompile  preproc.c:315  [OPEN]
+R69  MEDIUM  miscompile  preproc.c:315  [FIXED #196]
     #if evaluator types hex/octal literals from 0x80000000 to 0xFFFFFFFF as
     unsigned (int rules) instead of intmax_t
     Builds: both
@@ -2866,7 +2914,7 @@ R69  MEDIUM  miscompile  preproc.c:315  [OPEN]
         #endif
         }
 
-R70  MEDIUM  lifecycle  preproc.c:897  [OPEN]
+R70  MEDIUM  lifecycle  preproc.c:897  [FIXED #199]
     Embedded build leaks on the out-of-memory longjmp path: the header's open
     FILE, the header buffer, and the switch pre-scan's saved lexer state
     Builds: firmware configuration (C2WASM_EMBEDDED: device and simulator)
@@ -2892,7 +2940,7 @@ R70  MEDIUM  lifecycle  preproc.c:897  [OPEN]
     globals that c2wasm_reset() closes and frees (or allocate before opening
     and close before the second allocation).
 
-R71  MEDIUM  accepts-invalid  preproc.c:1097  [OPEN]
+R71  MEDIUM  accepts-invalid  preproc.c:1097  [FIXED #196]
     Invalid or unsupported directives are silently ignored: missing #endif,
     unknown directives, #pragma once, #line, malformed #include, #define of a
     keyword
@@ -2929,7 +2977,7 @@ R71  MEDIUM  accepts-invalid  preproc.c:1097  [OPEN]
         void loop(void) { print_i32(2); delay_ms(1000); }
         int important_global = 5;
 
-R72  MEDIUM  docs  preproc.c:630  [OPEN]
+R72  MEDIUM  docs  preproc.c:630  [FIXED #196]
     #if evaluator is not the 'full constant expression evaluation' the manual
     claims: no ?:, no line continuation, macro operands evaluated as if
     parenthesised, division by zero silently 0
@@ -2983,7 +3031,7 @@ R72  MEDIUM  docs  preproc.c:630  [OPEN]
         #endif
         }
 
-R73  MEDIUM  miscompile  type.c:154  [OPEN]
+R73  MEDIUM  miscompile  type.c:154  [FIXED #197]
     uint8_t/int8_t/uint16_t/int16_t are plain 32-bit ints while sizeof()
     reports 1 and 2: buffers overrun, values never wrap, operands are not
     promoted to int
@@ -3032,7 +3080,7 @@ R73  MEDIUM  miscompile  type.c:154  [OPEN]
             print_i32(*n);
         }
 
-R74  MEDIUM  rejects-valid  stmt.c:784  [OPEN]
+R74  MEDIUM  rejects-valid  stmt.c:784  [FIXED #197]
     const is one flag per declaration: 'const char *p' makes the pointer
     itself read-only, while const parameters, array elements and struct fields
     are not protected
@@ -3072,7 +3120,7 @@ R74  MEDIUM  rejects-valid  stmt.c:784  [OPEN]
             print_i32(n);
         }
 
-R75  MEDIUM  rejects-valid  stmt.c:820  [OPEN]
+R75  MEDIUM  rejects-valid  stmt.c:820  [FIXED #198]
     Array sizes and global initialisers accept only a single literal token,
     not a constant expression
     Builds: both
@@ -3110,7 +3158,7 @@ R75  MEDIUM  rejects-valid  stmt.c:820  [OPEN]
             print_i32(sizeof(grid));
         }
 
-R76  MEDIUM  rejects-valid  stmt.c:1440  [OPEN]
+R76  MEDIUM  rejects-valid  stmt.c:1440  [FIXED #198]
     A parameter list that starts with or contains a bare 'void *' parameter is
     rejected
     Builds: both
@@ -3140,7 +3188,7 @@ R76  MEDIUM  rejects-valid  stmt.c:1440  [OPEN]
             print_i32(b[3]);
         }
 
-R77  MEDIUM  invalid-wasm  stmt.c:1514  [OPEN]
+R77  MEDIUM  invalid-wasm  stmt.c:1514  [FIXED #198]
     A definition whose return type differs from its prototype is accepted and
     produces an invalid module
     Builds: both
@@ -3167,7 +3215,7 @@ R77  MEDIUM  invalid-wasm  stmt.c:1514  [OPEN]
         void setup(void) { print_i32(f()); }
         float f(void) { return 1.5f; }
 
-R78  MEDIUM  limit  c2wasm.h:639  [OPEN]
+R78  MEDIUM  limit  c2wasm.h:639  [FIXED #198]
     Hidden temporaries are never reused, so a function with about 22 array or
     field assignments hits 'too many locals' on the device
     Builds: firmware configuration (64 locals) in practice; standalone has the
@@ -3193,7 +3241,7 @@ R78  MEDIUM  limit  c2wasm.h:639  [OPEN]
     (reset a per-type free list in parse_stmt) and word the error as an
     internal temporary limit.
 
-R79  MEDIUM  rejects-valid  expr.c:1671  [OPEN]
+R79  MEDIUM  rejects-valid  expr.c:1671  [FIXED #198]
     A postfix ++/-- that starts an expression cannot be followed by an
     operator: 'while (i++ < 5)' and 'y = i++ + 1' are rejected
     Builds: both (standalone and firmware configuration)
@@ -3225,7 +3273,7 @@ R79  MEDIUM  rejects-valid  expr.c:1671  [OPEN]
             printf("%d %d\n", i, n);
         }
 
-R80  MEDIUM  accepts-invalid  expr.c:1711  [OPEN]
+R80  MEDIUM  accepts-invalid  expr.c:1711  [FIXED #198]
     Non-lvalues are accepted as assignment and increment targets: '-x = 5',
     '!x = 7', '++arr' on an array name
     Builds: both (standalone and firmware configuration)
@@ -3258,7 +3306,7 @@ R80  MEDIUM  accepts-invalid  expr.c:1711  [OPEN]
             printf("%d %d\n", x, arr[0]);
         }
 
-R81  MEDIUM  rejects-valid  expr.c:1593  [OPEN]
+R81  MEDIUM  rejects-valid  expr.c:1593  [FIXED #198]
     Integer-to-pointer check rejects ordinary pointer assignments: p =
     malloc(n), p = q++, p = *pp, p = c ? q : 0, s = f()
     Builds: both
@@ -3303,7 +3351,7 @@ R81  MEDIUM  rejects-valid  expr.c:1593  [OPEN]
             print_i32(*p);
         }
 
-R82  MEDIUM  rejects-valid  expr.c:1164  [OPEN]
+R82  MEDIUM  rejects-valid  expr.c:1164  [FIXED #198]
     Address-of only recognises fixed token patterns: &s.x, &p->x and &a[i].x
     are syntax errors, &function silently yields 0
     Builds: both
@@ -3346,7 +3394,7 @@ R82  MEDIUM  rejects-valid  expr.c:1164  [OPEN]
             print_i32(s.y); print_i32(ga[1].y); print_i32(ga[2].y);
         }
 
-R83  MEDIUM  miscompile  stmt.c:561  [OPEN]
+R83  MEDIUM  miscompile  stmt.c:561  [FIXED #198]
     switch on a long long selector compares only the low 32 bits
     Builds: both
 
@@ -3384,7 +3432,7 @@ R83  MEDIUM  miscompile  stmt.c:561  [OPEN]
             }
         }
 
-R84  MEDIUM  compiler-crash  assemble.c:76  [OPEN]
+R84  MEDIUM  compiler-crash  assemble.c:76  [FIXED #199]
     Assembler call-fixup patcher trusts fixup positions: out-of-bounds read of
     imp_remap and unbounded LEB decode
     Builds: both (standalone, sanitizer and firmware-configuration builds all
@@ -3421,7 +3469,7 @@ R84  MEDIUM  compiler-crash  assemble.c:76  [OPEN]
             print_i32((int)u);
         }
 
-R85  MEDIUM  memory-safety  stmt.c:1541  [OPEN]
+R85  MEDIUM  memory-safety  stmt.c:1541  [FIXED #199]
     Free-then-allocate leaves a dangling pointer: double free in
     c2wasm_reset() when the allocation fails (embedded build)
     Builds: Firmware configuration (C2WASM_EMBEDDED) only; the simulator
@@ -3448,7 +3496,7 @@ R85  MEDIUM  memory-safety  stmt.c:1541  [OPEN]
     Fix sketch: Allocate the new block first and free the old one afterwards,
     or set the field to NULL immediately after cw_free.
 
-R86  MEDIUM  lifecycle  expr.c:1837  [OPEN]
+R86  MEDIUM  lifecycle  expr.c:1837  [FIXED #199]
     cw_fatal's longjmp leaks code buffers held in C locals (ternary/for/sizeof
     temp buffers, assembler section buffers)
     Builds: Firmware configuration only (standalone has 256 locals, compiles
@@ -3495,7 +3543,7 @@ R86  MEDIUM  lifecycle  expr.c:1837  [OPEN]
                 : 0);
         }
 
-R87  MEDIUM  rejects-valid  preproc.c:224  [OPEN]
+R87  MEDIUM  rejects-valid  preproc.c:224  [FIXED #199]
     conez_api.h names that c2wasm does not provide: inflate_*/deflate_*
     (documented as available), millis64, host_sscanf, and every header
     constant
@@ -3535,7 +3583,7 @@ R87  MEDIUM  rejects-valid  preproc.c:224  [OPEN]
             print_i32(fd + ok);
         }
 
-R88  MEDIUM  rejects-valid  firmware/src/console/commands.cpp:3827  [OPEN]
+R88  MEDIUM  rejects-valid  firmware/src/console/commands.cpp:3827  [FIXED #199]
     `#include "user.h"` cannot find the header from either embedder: the
     filename passed in is not a usable path
     Builds: firmware (cmd_compile) and simulator; the standalone tool is fine.
@@ -3565,7 +3613,7 @@ R88  MEDIUM  rejects-valid  firmware/src/console/commands.cpp:3827  [OPEN]
     device-side fopen failure follows from LittleFS being mounted at
     LFS_PREFIX.
 
-R89  MEDIUM  lifecycle  stmt.c:1548  [OPEN]
+R89  MEDIUM  lifecycle  stmt.c:1548  [FIXED #199]
     Two ordinary error paths drop a live code buffer: function redefinition
     and 'control stack overflow' in a for statement
     Builds: both leak; only the firmware configuration (and the simulator)
@@ -3601,7 +3649,7 @@ R89  MEDIUM  lifecycle  stmt.c:1548  [OPEN]
         void helper(void) { print_i32(3); }
         void setup(void) { helper(); }
 
-R90  MEDIUM  accepts-invalid  stmt.c:783  [OPEN]
+R90  MEDIUM  accepts-invalid  stmt.c:783  [FIXED #197]
     Objects of type void are accepted: 'void x;', 'void g;', a void struct
     field, 'void x = 8.0f;'
     Builds: both
@@ -3629,7 +3677,7 @@ R90  MEDIUM  accepts-invalid  stmt.c:783  [OPEN]
         struct P { void y; };
         void setup(void){ void x = 8.0f; }
 
-R91  MEDIUM  lifecycle  expr.c:19  [OPEN]
+R91  MEDIUM  lifecycle  expr.c:19  [FIXED #199]
     Expression-state statics in expr.c are not reset between compiles: a
     second compile of the same file reports a different set of errors
     Builds: firmware configuration and simulator (any process that compiles
@@ -3654,7 +3702,7 @@ R91  MEDIUM  lifecycle  expr.c:19  [OPEN]
     Fix sketch: Add an expr_init() that resets these statics and call it from
     cw_compile(); make the literal error path set the expression metadata.
 
-R92  MEDIUM  other  stmt.c:1235  [OPEN]
+R92  MEDIUM  other  stmt.c:1235  [FIXED #199]
     Undefined behaviour in the compiler's own constant handling (INT_MIN
     negation, out-of-range float to int, signed overflow in folding, memcpy
     from NULL)
@@ -3700,7 +3748,7 @@ R92  MEDIUM  other  stmt.c:1235  [OPEN]
             t(x);
         }
 
-R93  MEDIUM  miscompile  stmt.c:990  [OPEN]
+R93  MEDIUM  miscompile  stmt.c:990  [FIXED #198]
     `struct P b = a;` aliases a instead of copying, and `*p = a` writes a's
     address into the first field
     Builds: both (standalone and firmware configuration)
@@ -3739,7 +3787,7 @@ R93  MEDIUM  miscompile  stmt.c:990  [OPEN]
             print_i32(c.y);          /* 2 */
         }
 
-R94  MEDIUM  memory-safety  main.c:222  [OPEN]
+R94  MEDIUM  memory-safety  main.c:222  [FIXED #199]
     read_file() ignores ftell() failure: non-seekable input overflows a
     zero-length heap buffer
     Builds: standalone only (firmware and simulator do not use read_file)
@@ -3761,7 +3809,7 @@ R94  MEDIUM  memory-safety  main.c:222  [OPEN]
     Fix sketch: Check the fseek/ftell results and fall back to a growing read
     loop for non-seekable inputs.
 
-R95  MEDIUM  diagnostic  lexer.c:818  [OPEN]
+R95  MEDIUM  diagnostic  lexer.c:818  [FIXED #197]
     Documented-unsupported constructs get generic or misleading parse errors;
     many tokens are printed as `<token>`
     Builds: both (standalone and firmware configuration; shared
@@ -3794,7 +3842,7 @@ R95  MEDIUM  diagnostic  lexer.c:818  [OPEN]
     function-like #define is skipped, and skip the declared-but-not-defined
     pass when had_error is set.
 
-R96  MEDIUM  miscompile  stmt.c:593  [OPEN]
+R96  MEDIUM  miscompile  stmt.c:593  [FIXED #198]
     A switch with more than 256 case labels and a `default:` that is not last
     sends every value to default
     Builds: both (standalone and firmware configuration)
@@ -3815,7 +3863,7 @@ R96  MEDIUM  miscompile  stmt.c:593  [OPEN]
     table is full, or size the table dynamically; do not fall through to the
     unresolved path silently.
 
-R97  MEDIUM  rejects-valid  expr.c:984  [OPEN]
+R97  MEDIUM  rejects-valid  expr.c:984  [FIXED #198]
     ++ and -- work only on plain variables; array elements, struct fields and
     *p are rejected
     Builds: Both: standalone and firmware configuration.
@@ -3845,7 +3893,7 @@ R97  MEDIUM  rejects-valid  expr.c:984  [OPEN]
             print_i32(count[3]);
         }
 
-R98  MEDIUM  limit  documentation/c2wasm.txt:?  [OPEN]
+R98  MEDIUM  limit  documentation/c2wasm.txt:?  [FIXED #200]
     No compiler limit is documented, the device limits are far smaller, and
     the messages do not state them
     Builds: both; the small limits and the misleading 'undefined variable' are
@@ -3873,7 +3921,7 @@ R98  MEDIUM  limit  documentation/c2wasm.txt:?  [OPEN]
     Fix sketch: Document the table, print the numeric limit in each message,
     and add one test per limit run against a C2WASM_EMBEDDED build.
 
-R99  MEDIUM  miscompile  expr.c:1083  [OPEN]
+R99  MEDIUM  miscompile  expr.c:1083  [FIXED #198]
     &*expr yields the address of the pointer object instead of the pointer's
     value (&*s.p is &s.p); writing through it corrupts the pointer
     Builds: both
@@ -3912,7 +3960,7 @@ R99  MEDIUM  miscompile  expr.c:1083  [OPEN]
             print_i32(s.p == g);    /* 1; c2wasm: 0 (s.p was overwritten with 99) */
         }
 
-R100  MEDIUM  accepts-invalid  expr.c:577  [OPEN]
+R100  MEDIUM  accepts-invalid  expr.c:577  [FIXED #198]
     A user function named like a native math builtin, print or printf is
     accepted and then silently ignored
     Builds: both
@@ -3946,7 +3994,7 @@ R100  MEDIUM  accepts-invalid  expr.c:577  [OPEN]
             print_i32(trunc(300));
         }
 
-R101  MEDIUM  miscompile  stmt.c:1233  [OPEN]
+R101  MEDIUM  miscompile  stmt.c:1233  [FIXED #198]
     Global scalar initialisers: 'float g = -0;' becomes -0.0 and 'double g =
     1.1f;' keeps double precision
     Builds: both (standalone and firmware configuration; identical output on
@@ -3983,7 +4031,7 @@ R101  MEDIUM  miscompile  stmt.c:1233  [OPEN]
             printf("local:  z=%g eq=%d d=%.17g\n", lz, ld == 1.1f, ld);
         }
 
-R102  MEDIUM  miscompile  expr.c:79  [OPEN]
+R102  MEDIUM  miscompile  expr.c:79  [FIXED #198]
     A scalar local whose address is taken becomes one static slot shared by
     all activations: recursion returns wrong results
     Builds: both (standalone and firmware configuration)
@@ -4021,7 +4069,7 @@ R102  MEDIUM  miscompile  expr.c:79  [OPEN]
             print_i32(depth(3));
         }
 
-R103  MEDIUM  rejects-valid  expr.c:897  [OPEN]
+R103  MEDIUM  rejects-valid  expr.c:897  [FIXED #198]
     Subscript index is parsed without ?:, = and comma: 'a[i < n ? i : n - 1]'
     and 'a[j = 3]' are rejected with unrelated errors
     Builds: both (standalone and firmware configuration)
@@ -4056,7 +4104,7 @@ R103  MEDIUM  rejects-valid  expr.c:897  [OPEN]
             print_i32(a[i < n ? i : n - 1]);    /* clamp the index */
         }
 
-R104  MEDIUM  rejects-valid  stmt.c:277  [OPEN]
+R104  MEDIUM  rejects-valid  stmt.c:277  [FIXED #198]
     2-D char arrays cannot be initialised from string literals; the error says
     braces are missing
     Builds: both (standalone and firmware configuration)
@@ -4092,7 +4140,7 @@ R104  MEDIUM  rejects-valid  stmt.c:277  [OPEN]
             printf("%s %s %s\n", names[0], names[1], names[2]);
         }
 
-R105  MEDIUM  rejects-valid  expr.c:1822  [OPEN]
+R105  MEDIUM  rejects-valid  expr.c:1822  [FIXED #198]
     Parenthesised lvalues are not lvalues: '(*p) = 5', '(x) = 9', '(a[1]) = 4'
     and '(*p) += 2' are rejected
     Builds: both (standalone and firmware configuration; identical
@@ -4130,7 +4178,7 @@ R105  MEDIUM  rejects-valid  expr.c:1822  [OPEN]
             print_i32(a[0]);
         }
 
-R106  MEDIUM  rejects-valid  type.c:91  [OPEN]
+R106  MEDIUM  rejects-valid  type.c:91  [FIXED #197]
     Struct fields cannot be multi-dimensional arrays ('int grid[3][3];' in a
     struct is a syntax error)
     Builds: both (standalone and firmware configuration; identical
@@ -4168,7 +4216,7 @@ R106  MEDIUM  rejects-valid  type.c:91  [OPEN]
             print_i32(m.grid[1][2] + m.n + (int)sizeof(struct M));
         }
 
-R107  MEDIUM  limit  c2wasm.h:368  [OPEN]
+R107  MEDIUM  limit  c2wasm.h:368  [FIXED #200]
     Modules the compiler accepts cannot be compiled by the device's wasm3: 30
     array stores in setup() end in 'wasm: no entry point' at run time
     Builds: Both compiler builds emit the module; the firmware configuration
@@ -4207,7 +4255,7 @@ R107  MEDIUM  limit  c2wasm.h:368  [OPEN]
     error in wasm_wrapper instead of 'no entry point'. Build one fwhost
     variant with the device's limits so make test-runtime covers it.
 
-R108  MEDIUM  limit  lexer.c:397  [OPEN]
+R108  MEDIUM  limit  lexer.c:397  [FIXED #196]
     Macro chains deeper than 16 are never diagnosed: a global initialiser
     becomes 0 and #if evaluates false
     Builds: both (identical output)

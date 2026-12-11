@@ -30,7 +30,7 @@ int STEP = 5;
 #define BIG_LIMIT 0
 #endif /* LIMIT */
 #define LONG_SUM (1000001 + 1000002 + 1000003 + 1000004 + 1000005 + 1000006 + 1000007 + 1000008 + 1000009 + 1000010 + 1000011 + 1000012 + 1000013 + 1000014)
-#define TWICE(x) ((x) * 2)
+/* (a function-like macro is an error: see reject_funclike_macro.c) */
 #undef LIMIT // comment
 #define LIMIT 20
 

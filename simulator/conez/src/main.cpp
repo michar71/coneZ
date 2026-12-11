@@ -1,4 +1,5 @@
 #include <QApplication>
+#include <clocale>
 #include "mainwindow.h"
 #include "sim_config.h"
 #include "artnet_receiver.h"
@@ -10,6 +11,10 @@
 int main(int argc, char *argv[])
 {
     QApplication app(argc, argv);
+    // Qt switches the process to the user's locale. The compilers and the
+    // script runtime read and print numbers with the C library (strtod,
+    // printf): with a comma-decimal locale "0.75" would be read as 0.
+    setlocale(LC_NUMERIC, "C");
     app.setApplicationName("ConeZ Simulator");
     char vbuf[32];
     snprintf(vbuf, sizeof(vbuf), "%d.%02d.%04d", VERSION_MAJOR, VERSION_MINOR, BUILD_NUMBER);

@@ -56,6 +56,7 @@ int cw_nuser_globals;
 uint8_t cw_callgraph[MAX_FUNCS][(MAX_FUNCS + 7) / 8];
 
 FoldSlot fold_p, fold_a, fold_b;
+const char *cw_include_root;
 
 /* ================================================================
  *  Diagnostics
@@ -93,14 +94,15 @@ void warn_fmt(const char *fmt, ...) {
 
 /* Look a name up as a variable, function or import: innermost scope first.
  * Macros are not found here -- the lexer expands them, and a name that
- * reaches the parser is never a macro reference. */
+ * reaches the parser is never a macro reference. A function of the ConeZ
+ * API enters the table here, the first time it is named. */
 Symbol *find_sym(const char *name) {
     for (int i = nsym - 1; i >= 0; i--) {
         Symbol *s = &syms[i];
         if (s->kind == SYM_DEFINE || s->kind == SYM_DEAD) continue;
         if (s->scope <= cur_scope && strcmp(s->name, name) == 0) return s;
     }
-    return NULL;
+    return cw_api_lookup(name);
 }
 
 Symbol *find_sym_kind(const char *name, SymKind kind) {
@@ -345,8 +347,9 @@ void cw_compile(void) {
     }
     lex_reset();   /* back to the main source: an error may have left us inside an include */
 
-    /* Check for forward-declared but undefined functions */
-    for (int i = 0; i < nsym; i++) {
+    /* Check for forward-declared but undefined functions. (Not after an
+     * error: the definition may simply not have been reached.) */
+    for (int i = 0; i < nsym && !had_error; i++) {
         if (syms[i].kind == SYM_FUNC && !syms[i].is_defined) {
             cw_error("%s: error: function '%s' declared but not defined\n",
                      src_file ? src_file : "<input>", syms[i].name);
@@ -422,6 +425,9 @@ Buf c2wasm_compile_buffer(const char *src, int len, const char *filename) {
 
 void c2wasm_reset(void) {
     lex_reset();
+    preproc_reset();
+    assemble_reset();
+    stmt_init();
     for (int i = 0; i < CW_MAX_HELD; i++) {
         cw_free(held[i]);
         held[i] = NULL;
@@ -494,21 +500,34 @@ const char *c2wasm_version_string(void) {
 
 #ifndef C2WASM_EMBEDDED
 
+/* Read the whole source. The size is not asked for first: the input may
+ * be a pipe or /dev/stdin, which has none. */
+#define CW_MAX_SOURCE (64 * 1024 * 1024)
 static char *read_file(const char *path, int *out_len) {
     FILE *fp = fopen(path, "rb");
     if (!fp) { fprintf(stderr, "c2wasm: cannot open '%s'\n", path); exit(1); }
-    fseek(fp, 0, SEEK_END);
-    long sz = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-    char *buf = malloc(sz + 1);
-    if (!buf) { fprintf(stderr, "c2wasm: out of memory\n"); fclose(fp); exit(1); }
-    if ((long)fread(buf, 1, sz, fp) != sz) {
+    size_t cap = 65536, len = 0;
+    char *buf = malloc(cap + 1);
+    for (;;) {
+        if (!buf) { fprintf(stderr, "c2wasm: out of memory\n"); fclose(fp); exit(1); }
+        len += fread(buf + len, 1, cap - len, fp);
+        if (len < cap) break;
+        if (cap >= CW_MAX_SOURCE) {
+            fprintf(stderr, "c2wasm: '%s' is too large\n", path);
+            fclose(fp); free(buf); exit(1);
+        }
+        cap *= 2;
+        char *nb = realloc(buf, cap + 1);
+        if (!nb) free(buf);
+        buf = nb;
+    }
+    if (ferror(fp)) {
         fprintf(stderr, "c2wasm: read error on '%s'\n", path);
         fclose(fp); free(buf); exit(1);
     }
-    buf[sz] = 0;
+    buf[len] = 0;
     fclose(fp);
-    *out_len = (int)sz;
+    *out_len = (int)len;
     return buf;
 }
 

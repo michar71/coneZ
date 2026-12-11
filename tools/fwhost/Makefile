@@ -34,26 +34,41 @@ FW_SRCS  = $(FWWASM)/wasm_psram_glue.cpp \
 DEPS     = fwhost.cpp $(FWWASM)/wasm_wrapper.cpp $(FW_SRCS) $(WASM3_SRCS) \
            $(wildcard $(WASM3)/*.h) $(wildcard $(FWWASM)/*.h) $(wildcard shim/*.h shim/*/*.h) Makefile
 
-all: fwhost-dram fwhost-psram
+all: fwhost-dram fwhost-psram fwhost-dev
 
-# $(1) = variant name, $(2) = d_m3UsePsramMemory. One compiler call per file;
-# the whole thing takes a few seconds.
+# wasm3 on the device compiles a function with small fixed tables; on this
+# machine it would take its desktop defaults (2000 entries) and run modules
+# the device refuses. fwhost-dev is built with the device's numbers: the
+# height from the firmware's build flags, the rest from the embedded-platform
+# block of wasm3's m3_config_platforms.h.
+M3_HEIGHT := $(shell sed -n 's/^[[:space:]]*-D d_m3MaxFunctionStackHeight=\([0-9][0-9]*\).*/\1/p' $(FW)/platformio.ini)
+ifeq ($(M3_HEIGHT),)
+$(error d_m3MaxFunctionStackHeight not found in $(FW)/platformio.ini)
+endif
+DEV_DEFS = -Dd_m3MaxFunctionStackHeight=$(M3_HEIGHT) -Dd_m3MaxConstantTableSize=64 \
+           -Dd_m3CodePageAlignSize=1024 -Dd_m3VerboseErrorMessages=0
+
+# $(1) = variant name, $(2) = d_m3UsePsramMemory, $(3) = more defines. One
+# compiler call per file; the whole thing takes a few seconds.
 define BUILD
 	@mkdir -p obj/$(1)
 	@for f in $(WASM3_SRCS); do \
-		$(CC) $(CFLAGS_) -Dd_m3UsePsramMemory=$(2) -c $$f -o obj/$(1)/$$(basename $$f .c).o || exit 1; \
+		$(CC) $(CFLAGS_) -Dd_m3UsePsramMemory=$(2) $(3) -c $$f -o obj/$(1)/$$(basename $$f .c).o || exit 1; \
 	done
 	@for f in fwhost.cpp $(FW_SRCS); do \
-		$(CXX) $(CXXFLAGS_) -Dd_m3UsePsramMemory=$(2) -c $$f -o obj/$(1)/$$(basename $$f .cpp).o || exit 1; \
+		$(CXX) $(CXXFLAGS_) -Dd_m3UsePsramMemory=$(2) $(3) -c $$f -o obj/$(1)/$$(basename $$f .cpp).o || exit 1; \
 	done
 	$(CXX) $(SAN) -o $@ obj/$(1)/*.o -lm
 endef
 
 fwhost-dram: $(DEPS)
-	$(call BUILD,dram,0)
+	$(call BUILD,dram,0,)
 
 fwhost-psram: $(DEPS)
-	$(call BUILD,psram,1)
+	$(call BUILD,psram,1,)
+
+fwhost-dev: $(DEPS) $(FW)/platformio.ini
+	$(call BUILD,dev,0,$(DEV_DEFS))
 
 # C modules built with clang against tools/wasm/conez_api.h: test/format.c
 # (the printf / snprintf / sscanf imports, which BASIC -- and so tools/bas2wasm's
@@ -65,6 +80,6 @@ test: all
 	@test/run.sh $(CURDIR)/fwhost-dram $(CURDIR)/fwhost-psram $(abspath $(SIM_RUN))
 
 clean:
-	rm -f fwhost-dram fwhost-psram obj/dram/*.o obj/psram/*.o test/out/*/*
+	rm -f fwhost-dram fwhost-psram fwhost-dev obj/dram/*.o obj/psram/*.o obj/dev/*.o test/out/*/*
 
 .PHONY: all test clean

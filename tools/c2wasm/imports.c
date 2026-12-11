@@ -152,6 +152,8 @@ const ImportDef imp_defs[IMP_COUNT] = {
     [IMP_DEFLATE_FILE]   = {"deflate_file",          2,{_I,_I},         1,{_I}},
     [IMP_DEFLATE_MEM_TO_FILE]={"deflate_mem_to_file",3,{_I,_I,_I},      1,{_I}},
     [IMP_DEFLATE_MEM]    = {"deflate_mem",           4,{_I,_I,_I,_I},   1,{_I}},
+    [IMP_MILLIS64]       = {"millis64",              0,{},              1,{WASM_I64}},
+    [IMP_HOST_SSCANF]    = {"host_sscanf",           3,{_I,_I,_I},      1,{_I}},
 };
 #undef _I
 #undef _F

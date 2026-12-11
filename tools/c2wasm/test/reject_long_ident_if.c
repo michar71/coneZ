@@ -1,0 +1,8 @@
+/* Review R57: an identifier longer than 63 characters in an #if. */
+#include <conez_api.h>
+#define a23456789012345678901234567890123456789012345678901234567890123 1
+void setup(void) {
+#if a23456789012345678901234567890123456789012345678901234567890123b
+    print_i32(1);
+#endif
+}

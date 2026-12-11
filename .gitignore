@@ -39,7 +39,9 @@ tools/__pycache__/
 tools/bas2wasm/bas2wasm
 tools/fwhost/fwhost-dram
 tools/fwhost/fwhost-psram
+tools/fwhost/fwhost-dev
 tools/c2wasm/c2wasm
+tools/c2wasm/c2wasm-emb
 tools/sewerpipe/sewerpipe
 tools/sewerpipe/test/__pycache__/
 simulator/conez/build/

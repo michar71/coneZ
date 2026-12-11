@@ -51,16 +51,23 @@ A typical c2wasm program:
 
 Include convention:
 
-  #include <conez_api.h>   — registers all ConeZ API functions as known
-                             imports with their C types. No file is read.
-  #include <stdint.h>      — and any other angle-bracket header: a
-                             compiler-internal no-op (those types are
-                             built in). No file is read.
+  #include <conez_api.h>   — makes the ConeZ API functions and the
+                             constants of that header known (true, false,
+                             NULL, M_PI, FILE_MODE_*, FILE_SEEK_*,
+                             FILE_TYPE_*, WAIT_*, CONEZ_API_VERSION). No
+                             file is read. A function takes a place in
+                             the symbol table only once it is used.
+  #include <stdint.h>      — and any other angle-bracket header: no file
+                             is read; the fixed-width types are built in.
+                             <stdbool.h> gives true and false; <stddef.h>,
+                             <stdlib.h>, <stdio.h> and <string.h> give
+                             NULL; <math.h> gives M_PI.
   #include "user_header.h" — a real file: its contents are loaded from
                              disk and compiled in place (resolved
                              relative to the including file's directory).
                              Includes may nest 8 deep; a header that
-                             includes itself without a guard is an error.
+                             includes itself without a guard or
+                             `#pragma once` is an error.
 
 Angle brackets are reserved for compiler-internal headers; double quotes
 always mean "open and compile a real file". `#include "conez_api.h"`
@@ -80,7 +87,12 @@ Types:
   int           32-bit signed integer (WASM i32)
   float         32-bit float (WASM f32)
   void          no value
-  char          8-bit integer (treated as i32)
+  char          8-bit signed integer. A character literal is a signed
+                char too: '\xff' is -1 and equals a char that holds 0xff.
+                Also: signed char, int8_t. unsigned char is uint8_t.
+  short         16-bit signed integer. Also: short int, int16_t.
+  unsigned short
+                16-bit unsigned integer. Also: uint16_t.
   double        64-bit float (WASM f64) — full arithmetic and comparison
                 support; globals, locals, parameters, return values all work
   long long     64-bit signed integer (WASM i64) — full arithmetic,
@@ -92,12 +104,12 @@ Types:
   unsigned long long
                 64-bit unsigned integer (WASM i64) — same unsigned opcode
                 selection. Also: unsigned long long int.
-  uint8_t, uint16_t, uint32_t
-                Unsigned i32 (same as unsigned int). sizeof returns 1, 2, 4.
-  uint64_t      Unsigned i64 (same as unsigned long long). sizeof returns 8.
+  int32_t, uint32_t
+                int and unsigned int.
+  int64_t, uint64_t
+                long long and unsigned long long.
   size_t        Unsigned i32 (equivalent to uint32_t on WASM32).
   long          accepted as qualifier (single long = int, with warning)
-  short         accepted as qualifier, treated as int (with warning)
   signed        accepted as qualifier, silently ignored (default is signed)
   _Bool / bool  treated as int (i32)
   const         enforced: assignment, ++ and -- on a const variable are
@@ -106,10 +118,28 @@ Types:
                 `const unsigned int BIG = 0x80000000;` is unsigned and a
                 64-bit const keeps 64 bits. An integer const can be an
                 array size or a case label. Both 'const int' and
-                'int const' orderings are accepted.
+                'int const' orderings are accepted. A const parameter
+                cannot be assigned either. `const char *p` is a pointer
+                that may change, to chars; `char * const p` is the
+                pointer that may not. An element or field of a const
+                array or struct cannot be assigned. Not checked: a write
+                through a pointer to const, and a single const field of
+                a struct that is not const.
   static        on globals and functions: accepted. On a local variable:
                 a static local — one object for the whole run, set once
                 from a constant initializer, visible only in its block.
+  inline, register, volatile, restrict
+                accepted and ignored. The words of a type may come in any
+                order (long int, int unsigned, unsigned long long int).
+  extern, typedef, enum, union
+                not supported: each is an error that names the keyword.
+
+  The 8- and 16-bit types take 1 and 2 bytes in arrays, structs and
+  memory, and a variable of such a type holds only its own range wherever
+  it lives: a uint8_t that is given 300 is 44, a uint16_t counter goes
+  from 65535 to 0, an int16_t from 32767 to -32768. In arithmetic they
+  are promoted to int first, as in C (uint16_t 65535 + 1 is 65536 until
+  it is stored back).
 
   Pointers are 32-bit addresses (i32). Every pointer carries its full
   type, up to four levels of pointer and array together (char **argv,
@@ -123,8 +153,8 @@ Types:
   section, a local in its function's frame. Members are accessed via '.'
   (struct lvalue) or '->' (pointer-to-struct); both compute the field
   address as base + offset and load/store using the field's scalar
-  opcode. Arrays of structs, struct fields that are arrays, and nested
-  structs all work, provided every struct used as a field is complete at
+  opcode. Arrays of structs, struct fields that are arrays (of up to
+  three dimensions), and nested structs all work, provided every struct used as a field is complete at
   the point of use. sizeof(struct T) reports the laid-out size. See
   "Structs" below.
 
@@ -132,7 +162,12 @@ Types:
     C type              WASM    sizeof
     ------              ----    ------
     void                —       1
-    char                i32     1
+    char, int8_t        i32     1
+    unsigned char, uint8_t
+                        i32     1
+    short, int16_t      i32     2
+    unsigned short, uint16_t
+                        i32     2
     int                 i32     4
     unsigned int        i32     4     (unsigned opcodes for / % < > <= >= >>)
     float               f32     4
@@ -251,7 +286,8 @@ Expressions (full C operator precedence):
   Logical:       &&  ||  !          (short-circuit evaluation)
   Bitwise:       &  |  ^  ~  <<  >>
   Assignment:    =  +=  -=  *=  /=  %=  &=  |=  ^=  <<=  >>=
-  Increment:     ++var  --var  var++  var--
+  Increment:     ++x  --x  x++  x--  on a variable, array element,
+                 struct field or *pointer
   Ternary:       cond ? then : else
   Comma:         expr1, expr2  (evaluates both, result is last)
   Cast:          (int)expr  (float)expr  (double)expr  (void)expr
@@ -298,7 +334,11 @@ Expressions (full C operator precedence):
   of !, && and || is an int. if / while / for / ?: / ! / && / || compare
   their operand with zero in its own type (0.5 is true).
   Assignment yields the stored value, so a = b[i] = *p = v stores to all.
-  ++ and -- on char and unsigned char wrap at 8 bits.
+  ++, -- and the compound assignments wrap an 8- or 16-bit variable at
+  its own width.
+  The left side of an assignment, ++ or -- must be a variable, an array
+  element, a field or *pointer, possibly in parentheses ((*p) = 5); a
+  comma expression, a negation or an array name is an error.
   Using the value of a void function, a struct where a number is needed,
   or a function name as a value is an error.
 
@@ -306,6 +346,7 @@ Literals:
   Integer:       42, 0xFF, 0x1A, 0755, -1
                  Suffixes: U/u, L/l, LL/ll (combined ULL/ull forms supported)
                  Invalid integer suffixes are rejected
+                 A literal too large for unsigned long long is an error
                  Invalid octal literals (e.g. 08, 09) are rejected
                  Invalid hex literals (e.g. 0x with no digits) are rejected
                  Type selection follows C-style fit rules in the compiler's
@@ -319,20 +360,29 @@ Literals:
                  Invalid float suffixes are rejected
                  Invalid exponents (e.g. 1e+, 1e-) are rejected
                  Adjacent-dot malformed forms (e.g. 1..2) are rejected
-  Character:     'A', '\n', '\t', '\\', '\0', '\x41', '\101', '\a', '\b', '\f', '\v', '\?'
+  Character:     'A', '\n', '\t', '\\', '\0', '\x41', '\101', '\a', '\b', '\f', '\v', '\?', '\e'
+                 The value is a signed char: '\xff' and '\377' are -1
                  Empty ('' ) and multi-character ('ab') literals are rejected
                  Invalid hex escapes (e.g. '\x') are rejected
-  String:        "hello\n", "multi" "part" (concatenation)
-                 Supports the same escape forms as character literals
+  String:        "hello\n", "multi" "part" (concatenation; a part may
+                 come from a macro or be __FILE__, __DATE__, __TIME__)
+                 Supports the same escape forms as character literals,
+                 and \uXXXX / \UXXXXXXXX (stored as UTF-8)
+                 \x takes every hex digit that follows, as in C, and the
+                 value must fit a char: write "\x1b" "be" to end one
+                 An octal escape is one to three digits
+                 An escape the compiler does not know (\q) is a warning,
+                 and stands for the character itself
                  Invalid hex escapes (e.g. "\x") are rejected
 
 Preprocessor:
   #include <conez_api.h>      Register all ConeZ API imports
   #include <stdint.h>         Silently ignored (any <...> header)
   #include "user_header.h"    Load + compile a real file from disk
-  #define NAME value          Object-like macros (no function-like macros)
-  #define LONG value \        Backslash line continuation in #define
-          continuation
+  #define NAME value          Object-like macros. A function-like macro
+                              (#define SQ(x) ...) is an error.
+  #define LONG value \        A backslash at the end of a line joins it to
+          continuation        the next one
   #undef NAME                 Remove a previously defined macro
   #ifdef NAME ... #endif      Conditional compilation
   #ifndef NAME ... #endif     Conditional compilation
@@ -340,6 +390,24 @@ Preprocessor:
   #elif                       Else-if chains: #if A / #elif B / #else / #endif
   #error message              Abort compilation with error message
   #warning message            Emit warning and continue compilation
+  #pragma once                Read this file only the first time it is
+                              included. Any other #pragma: a warning,
+                              and it is ignored.
+
+  A backslash at the end of a line joins the line to the next wherever
+  it stands, as in C: in a directive, in a string, between two halves of
+  a name or number, at the end of a // comment (which then includes the
+  next line). Source files with CR LF line endings compile the same as
+  with LF.
+
+  A directive starts its line (after spaces). These are errors, not
+  ignored: a directive the compiler does not have (#line, #include_next,
+  a misspelt #elseif), an #if / #ifdef still open at the end of its file,
+  #else or #endif without an #if, an #include without "file" or <file>,
+  and a '#' in the middle of a line.
+
+  A macro may have the name of a keyword or type (#define double float):
+  macros are looked up first.
 
   A macro body may be any length. A macro is not expanded again inside
   its own expansion (the C rule), so `#define x (x + 1)` means "the
@@ -351,7 +419,8 @@ Preprocessor:
 
   Common predefined macros:
   __LINE__, __FILE__, __DATE__, __TIME__, __COUNTER__,
-  __STDC__, __STDC_VERSION__, __STDC_HOSTED__
+  __STDC__, __STDC_VERSION__, __STDC_HOSTED__, and __C2WASM__ (1; not
+  defined by clang, so #ifdef __C2WASM__ tells the two compilers apart)
 
   #if supports full constant expression evaluation:
   #if 0 ... #endif            Block comment via preprocessor
@@ -365,16 +434,20 @@ Preprocessor:
   #if A + B == C              Arithmetic: +  -  *  /  %
   #if A & B                   Bitwise:    &  |  ^  ~  <<  >>
   #if (A + 1) * 2             Parenthesized subexpressions
+  #if A ? B : C               Conditional
   #if 'A'                     Character literals
   #if VERSION > 2 && defined(FEATURE)
                               Complex expressions combining all of the above
 
-  The #if evaluator uses 64-bit integer arithmetic internally with
-  signed/unsigned-aware comparisons and division/modulo behavior.
-  Object-like macro values used in #if may be literals, identifiers,
-  or constant expressions; a macro that leads back to itself counts as an
-  undefined identifier (0), as in C. Nesting of parentheses and operators
-  is limited (see "Limits").
+  All #if arithmetic is 64 bits wide, as in C: 0xFFFFFFFF is a positive
+  number there and `#if 0xFFFFFFFF > -1` is true. A value is unsigned
+  only with a U suffix or when it does not fit 63 bits. &&, || and ?:
+  evaluate only the side that counts (`#if 0 && 1/0` is fine); division
+  by zero on a side that is evaluated is an error.
+  A macro in an #if is replaced by its text, as everywhere else: with
+  `#define E 1 + 2`, `#if E * 2 == 5` is true. A macro that leads back
+  to itself counts as an undefined identifier (0), as in C. Nesting of
+  parentheses and operators is limited (see "Limits").
   Signed macro values (e.g. #define NEG -1) are handled correctly.
   Macros that start with a literal but include operators (e.g. 1ULL<<63)
   are evaluated as full expressions in #if.
@@ -406,6 +479,20 @@ printf(fmt, args...):
 print(str):
   Shorthand for print_str(ptr, len). Only accepts string literals:
     print("hello world\n");
+
+sscanf(str, fmt, &a, &b, ...):
+  Compiles to host_sscanf(str, fmt, args_ptr): the pointers are stored
+  at memory address 0xF000 and the host parses str into what they point
+  to. At most 16 pointers. Returns the number of fields stored.
+
+    int x, y;
+    if (sscanf(line, "%d %d", &x, &y) == 2) ...
+
+A function of the program's own may have the name of a built-in one
+(print, printf, sscanf, sqrtf, trunc, ...). From its declaration on,
+the program's function is what a call means. Declare or define it before
+the first call: defining it after the built-in one was already called is
+an error.
 
 WASM-native math (single opcode, no import):
   These functions compile directly to WASM opcodes with zero overhead.
@@ -463,7 +550,7 @@ All functions declared in tools/wasm/conez_api.h are available after
   Sun:        get_sunrise, get_sunset, sun_valid, is_daylight,
               get_sun_azimuth, get_sun_elevation
 
-  Time:       millis, delay_ms, time_valid, get_second, get_minute,
+  Time:       millis, millis64, delay_ms, time_valid, get_second, get_minute,
               get_hour, get_day, get_month, get_year,
               get_day_of_week, get_day_of_year, get_is_leap_year,
               get_epoch_ms, get_uptime_ms, get_last_comm_ms
@@ -493,7 +580,12 @@ All functions declared in tools/wasm/conez_api.h are available after
 
   LUT:        lut_load, lut_save, lut_check, lut_get, lut_set, lut_size
 
-  Format:     host_snprintf (low-level snprintf to WASM memory)
+  Format:     host_snprintf (low-level snprintf to WASM memory),
+              sscanf (see "Builtins")
+
+The header's inline helpers that are written in C for clang (the string
+and memory functions, snprintf, sprintf) are not part of c2wasm: it does
+not read the file. See "NOT Supported".
 
 See documentation/wasm-api.txt for full API documentation.
 
@@ -503,12 +595,13 @@ NOT Supported
 
 The following C features are NOT in scope:
 
-  - union, enum, typedef
+  - union, enum, typedef, extern ("'typedef' is not supported")
   - Anonymous structs, bitfields
   - Passing structs by value to/from functions; struct assignment (a = b)
+    and initializing one struct from another (struct P b = a;)
   - Pointers to arrays and to functions (int (*p)[3], void (*f)(void))
-  - Function-like macros (#define SQ(x) ...)
-  - goto, labels
+  - Function-like macros (#define SQ(x) ...): an error at the #define
+  - goto, labels ("labels and goto are not supported")
   - Variadic functions (except printf builtin)
   - String operations at runtime (strlen, strcmp, etc.)
   - Variable-length arrays; more than four levels of pointer/array
@@ -524,10 +617,11 @@ For programs requiring the features above, use clang --target=wasm32 instead.
 
 Known defects: a code review in December 2026 found many places where
 c2wasm accepted a program and compiled it wrongly, or crashed on bad
-input. The 54 critical and high findings are fixed (known-bugs #187 to
-#195); the medium and low ones are listed with reproductions and their
-status (OPEN / FIXED) in documentation/c2wasm-review.txt. Check that
-list when a program behaves differently from what C says it should.
+input. The 54 critical and high findings (known-bugs #187 to #195) and
+the 54 medium ones (#196 to #201) are fixed; the low ones are listed
+with reproductions and their status (OPEN / FIXED) in
+documentation/c2wasm-review.txt. Check that list when a program behaves
+differently from what C says it should.
 
 Current Array/Pointer Limitations
 ---------------------------------
@@ -581,7 +675,8 @@ Current Array/Pointer Limitations
   - idx[arr] (the subscripted operand must be the pointer or array)
   - Assigning an integer expression other than 0 to a pointer variable
     without a cast; malloc/calloc/realloc return void * and need none
-  - Qualifier checking beyond const on the variable itself
+  - const checking of a write through a pointer to const (*p = 1 with
+    const int *p) or to one const field of a struct
 
   Sizes: one array dimension, and a whole array, struct or frame, may be
   at most 24576 bytes; an array size must be a constant from 1 up.
@@ -639,8 +734,11 @@ Field access uses the usual C syntax:
 
 Behind the scenes each struct tag is entered into a compile-time layout
 table. Fields are laid out sequentially with natural alignment (1/2/4
-bytes) and the total struct size is rounded up to the next 4-byte
-boundary. The compiler emits plain scalar i32/i64/f32/f64 loads and
+bytes; a double or long long field is aligned to 4, not to 8 as clang
+does, so a struct with such a field can be laid out differently from
+the same struct in a clang-built module) and the total struct size is
+rounded up to the next 4-byte boundary. A field may be an array of up
+to three dimensions (int grid[3][3];). The compiler emits plain scalar i32/i64/f32/f64 loads and
 stores against base + field_offset — there is no hidden struct copy
 path.
 
@@ -770,13 +868,14 @@ Source files in tools/c2wasm/:
   main.c        Driver: global state, symbol table, data section, frames,
                 diagnostics, argument parsing, top-level compile
   lexer.c       C tokenizer: identifiers, keywords, literals, operators,
-                comments. Reads from a stack of inputs (the file, each
-                #include, each macro being expanded). Also the pre-scan
-                for `&name`
-  preproc.c     Preprocessor: #include, #define/#undef (with line
-                continuation), #ifdef/#ifndef/#elif/#else/#endif,
-                #error/#warning, full #if constant expression evaluator,
-                API registration
+                comments, backslash-newline. Reads from a stack of inputs
+                (the file, each #include, each macro being expanded).
+                Macros and the header constants are looked up before
+                keywords. Also the pre-scan for `&name`
+  preproc.c     Preprocessor: #include, #define/#undef,
+                #ifdef/#ifndef/#elif/#else/#endif, #error/#warning,
+                #pragma once, the #if evaluator (it reads the lexer's
+                tokens in a directive mode), the API function lookup
   type.c        Type parsing (specifiers, struct definitions, one
                 declarator's '*'s)
   type_ops.c    Type construction and queries (pointer, array, decay,
@@ -786,9 +885,10 @@ Source files in tools/c2wasm/:
                 comma, sizeof, printf/print builtins
   stmt.c        Statement parser (one small function per statement kind),
                 declarations and initializers, function definitions
-  assemble.c    Frame layout and the recursion check, then WASM binary
-                assembly: type/import/function/memory/global/export/code/
-                data sections, import index remapping
+  assemble.c    Frame layout and the recursion check, the check of each
+                function against the device's WASM runtime, then WASM
+                binary assembly: type/import/function/memory/global/
+                export/code/data sections, import index remapping
   buf.c         Byte buffer primitives (from bas2wasm, with f64/i64 additions)
   imports.c     ConeZ API import definition table (from bas2wasm)
 
@@ -817,6 +917,14 @@ Things worth knowing before changing it:
   - The statement parser's functions are deliberately small and not
     inlined (CW_NOINLINE): on the device their stack frames are what
     limits nesting. See "Compiling on the device".
+  - An API function is not in the symbol table until the program names
+    it: find_sym() falls back to cw_api_lookup(), which adds it then. A
+    function of the program's own with that name, declared first, wins.
+  - Buffers that live across a call that can end the compile are either
+    registered with cw_hold() or are file-scope statics that a reset
+    function frees (the assembler's, the open switches' case values).
+    A fail-point harness that makes every allocation of a compile fail
+    in turn found no leak and no open file in 303 programs; keep it so.
 
 
 Constant Folding
@@ -884,6 +992,16 @@ do not fold the `2 * 3` because the multiplication is left-associative
 and the parser inserts an `i32.mul` between the two literals. For deeper
 optimization, use clang.
 
+Where the language needs a constant (an array size, a case label, a
+designator, the initializer of a global or a static local) the look-back
+is not enough: `int a[1 + 2 * (3 + 4)]` has more than three operands
+pending, and &&, || and ?: generate blocks. There the compiler
+interprets the code it has just generated (const_eval_tail() in expr.c:
+constants, integer and float arithmetic, comparisons, conversions, the
+temporaries and if/else blocks of &&, || and ?:) and replaces it with
+the one constant. Code with anything else in it (a variable, a call, a
+load) is "must be a constant expression".
+
 
 Examples
 --------
@@ -912,6 +1030,7 @@ The test suite is in tools/c2wasm/test/. Run with:
   make test-runtime   # semantic: execute under node + diff output
   make diff           # differential: same tests compiled by clang
   make verify         # byte-exact comparison with test/baseline/
+  make test-emb       # the firmware configuration of the compiler
 
 `make test` compiles each .c file to .wasm and validates with
 wasm-validate. Reject tests (reject_*.c) verify that the compiler
@@ -940,7 +1059,7 @@ The fold_basic/fold_nested/fold_unary/fold_compare/fold_mixed tests
 specifically pin down the constant-folding pass's behavior across
 i32/i64/f32/f64, arithmetic/bitwise/shift/comparison, mixed-type
 promotion, unary minus, and 3-slot nested-subexpression patterns.
-Currently 105 runtime tests. Most EXPECTED blocks were snapshotted from
+Currently 120 runtime tests. Most EXPECTED blocks were snapshotted from
 known-good compiler output via `node test/run_runtime.js --generate`
 (which writes a block for any clean-running test that lacks one) and
 then spot-checked against the inline `/* N */` intent comments;
@@ -965,10 +1084,35 @@ test/baseline/. It detects any change in the generated code, wanted or
 not; after an intended change, check the suites above and regenerate
 with test/make_baseline.sh.
 
+`make test-emb` builds ./c2wasm-emb, the compiler as the firmware has it
+(C2WASM_EMBEDDED: the small tables, the message queue, cw_fatal through
+longjmp) with a desktop driver (test/emb/emb_driver.c) and with
+AddressSanitizer and UBSan, and runs test/run_emb.sh:
+  - every program of the test suite: the module must be byte for byte
+    what the standalone compiler writes, or the compile must fail with a
+    message that names a limit;
+  - for each limit of the device build one generated program at the limit
+    and one past it: the first compiles, the second fails with a message
+    that states the limit, once per compile (each is compiled twice in
+    one process, which also shows that nothing is left over);
+  - the function-size check against the device's WASM runtime (see
+    "Limits"): programs at the edge are compiled and then run on
+    tools/fwhost/fwhost-dev, the firmware's host code with wasm3 built
+    with the device's limits (skipped with a note when tools/fwhost has
+    not been built);
+  - #include "file" the way the firmware and the simulator call the
+    compiler (cw_include_root).
+Any sanitizer report fails the test it came from.
+
 The test/rv_*.c files are the regression tests for the December 2026
-review (R1..R54): macros, scopes, static locals, address-of, pointers,
-types, operators, control flow, initializers, constants, globals. Each
-was checked against clang before its EXPECTED block was generated.
+review: R1..R54 (macros, scopes, static locals, address-of, pointers,
+types, operators, control flow, initializers, constants, globals) and
+R55..R108 (escapes, line splicing, CR LF, literals, string
+concatenation, #if arithmetic, #pragma once, keyword macros, 8- and
+16-bit types, array fields, qualifiers, the header constants, constant
+expressions, replacing a built-in function). Each was checked against
+clang before its EXPECTED block was generated. rv_crlf.c has CR LF line
+endings on purpose; .gitattributes keeps them.
 
 Test files cover: basic types, arithmetic, bitwise ops, comparisons,
 control flow (if/while/do/for/switch/break/continue), assignment ops,
@@ -1059,11 +1203,10 @@ sanitizer flags, scan the diagnostics, then restore the normal build:
 The loop prints nothing when the compiler is clean. Do not rely on
 `make test` for this: a UBSan report does not change the exit code, and
 a reject_* test passes on any non-zero exit, including a sanitizer
-abort. This covers the standalone build only; the firmware
-configuration (C2WASM_EMBEDDED, smaller tables) needs a small driver
-that calls c2wasm_compile_buffer(), as cmd_compile() does. Both
+abort. This covers the standalone build; the firmware configuration is
+covered by `make test-emb`, which is always a sanitizer build. Both
 configurations were clean on every test, example and review
-reproduction after the December 2026 fixes (known-bugs #187-#195).
+reproduction after the December 2026 fixes (known-bugs #187-#201).
 
 Not covered by any target: a trap at run time (the node harness counts
 it as a failure, so there is no test for "recursion past the frame
@@ -1118,6 +1261,18 @@ Library API:
       Reset all compiler state for reuse. Must be called between
       compilations.
 
+  const char *cw_include_root;
+      Where #include "file" looks (NULL by default). The compiler forms a
+      header's name from the directory part of `filename` and the name in
+      the directive, and collapses ./ and dir/../ in it; that name is what
+      messages show. To open the file it puts cw_include_root in front.
+      An embedder whose script names are not paths fopen() takes sets it
+      around the compile: the firmware passes the script's shell path
+      ("/demo.c") and sets the root to the LittleFS mount point; the
+      simulator passes the bare file name and sets the root to the
+      script's directory with a trailing slash. With NULL the name is
+      opened as it is, which is what the standalone compiler does.
+
 Single-TU embedding:
 
   The simulator includes all c2wasm .c files into a single compilation
@@ -1159,7 +1314,8 @@ Firmware embedding:
   allocates them (syms, func_bufs, ctrl_stk, data_buf, struct_types,
   token buffers, message queue) only during compilation: about 54 KB,
   plus a copy of the source, the names and macro bodies, the code being
-  generated and the finished module. About 5.4 KB of RAM is permanent.
+  generated and the finished module. About 5.3 KB of RAM is permanent
+  (5252 bytes of .bss/.data in the firmware's map file).
 
   The compile CLI command compiles .c files on-device:
 
@@ -1191,18 +1347,35 @@ that stack:
         error: code nested too deeply for the compiler's stack here
         (split the expression, or move nested code into a function)
 
-    The reserve covers what runs below such a check without one of its
-    own: the rest of the parser between two recursion points (about
-    1.3 KB at most in the tests), the lexer and preprocessor, formatting
-    one message (about 1.1 KB through vsnprintf), the allocator, and an
-    interrupt frame.
+    The reserve covers what runs below a position that a check has
+    approved: the parser, lexer and preprocessor until the next check
+    (0.8 KB at most in the tests, the examples and a set of constructed
+    worst cases), formatting one message (about 1.1 KB through
+    vsnprintf), the allocator, and an interrupt frame.
+    A check that has passed stays valid after its function has
+    returned, because the end of the stack does not move. So what
+    counts is how far the stack goes beyond the deepest check so far,
+    not beyond the nearest one still on the stack. Binary operators ten
+    precedence levels deep inside ?: inside an array size run 2.8 KB
+    below the statement's check, but every operand on the way was
+    parsed, and checked, deeper than the operator code that follows it.
 
 Where the numbers come from: the frame sizes are read from the built
 firmware (`entry a1, N` in the disassembly of firmware.elf), and a
 desktop build of the same sources with -finstrument-functions adds them
 up along the real call chain for each test and example. With the
-frames as of known-bugs #192 no test or example needs more than 2.4 KB
-below cmd_compile(); before, the example hsv_rainbow.c needed 8.2 KB.
+frames as of known-bugs #201 no example needs more than 2.0 KB below
+cmd_compile() and no test more than 3.3 KB (test/rv_const_expr.c, which
+nests constant expressions on purpose; 2.3 KB for the others). A
+constructed worst case, ten operator levels in a printf argument,
+reaches 3.6 KB. Writing the module at the end takes 2.0 KB at the top
+level: 1.7 KB of it is the one frame of cw_assemble_to_buf(), which is
+not part of any recursion. Before known-bugs #187 the example
+hsv_rainbow.c needed 8.2 KB.
+The tests of the nesting limits go deeper in this model, which has no
+stack check. An #if expression takes 272 bytes for each level of
+parentheses: with 7 KB free the stack check ends one at about 12
+levels, before the limit of 16 is reached.
 None of this has been measured on a cone. If the parser's functions
 grow, re-check: `xtensa-esp32s3-elf-objdump -d firmware.elf` and look at
 the `entry` instruction of parse_stmt, unary_lv, init_list, pp_unary,
@@ -1212,17 +1385,49 @@ The simulator runs the same embedded build on a desktop stack, with
 cw_stack_floor unset: a program that is nested too deeply for a cone
 may still compile there, up to the nesting limits.
 
-A module can also be refused when it is loaded, not when it is
-compiled: the device's wasm3 allows a function 128 value slots (an
-int/float local or temporary is one, a double/long long two). A
-function with roughly 60 int locals or 30 double locals, less what its
-deepest expression needs, fails with
+What the device's WASM runtime takes
+------------------------------------
+
+wasm3 compiles a function, the first time it is called, with tables of
+a fixed size: d_m3MaxFunctionStackHeight entries (one for each
+parameter, each local including the compiler's temporaries, each value
+in use, each open block that has a result) and twice as many value
+slots (an int or float takes one, a double or long long two; constants
+and intermediate results need some as well). A function that needs more
+is refused:
 
     wasm: cannot compile setup(): compiling function overran its stack
     height limit
 
-and the program does not start. The simulator and tools/fwhost have a
-much higher limit, so this shows only on a cone. Split the function.
+The firmware is built with 128 entries (the -D in platformio.ini; it
+costs 5 bytes of RAM per entry while a module is loaded, and the same
+again on the WASM task's stack while a module is parsed). c2wasm knows
+the number (CW_M3_STACK_HEIGHT in c2wasm.h; the firmware build fails if
+the two differ) and works out, for each function it has compiled, an
+upper bound of what wasm3 will need (m3_check() in assemble.c). Over
+the limit the compile fails:
+
+    error: function 'setup' is too large for the device: it needs 131
+    entries of the WASM runtime's stack (limit 128). Use fewer variables
+    in it, or split it up
+
+so a program that compiles also loads. In practice: 64 int, float,
+double or long long locals in one function fit, also together with an
+8-argument call or a printf with 16 arguments; the limit is reached by
+a function that has close to 64 64-bit locals and 8 parameters and then
+nests calls with many arguments inside each other. The number is a
+bound, not wasm3's own count: it was never lower than what wasm3 needed
+in 47,762 generated programs, and at most 33 higher, so right at the
+limit a function can be refused that wasm3 would still have taken. The
+standalone compiler prints the largest function of a program:
+
+    largest function: setup, 49 of the device's 128 stack entries
+
+The check is the same in the standalone compiler and in the simulator
+(whose own wasm3 would take 2000 entries), because the program is meant
+for the device. A module built by clang is not checked by anybody before
+it is loaded; tools/fwhost/fwhost-dev is a desktop runner with the
+device's limits that shows what a cone will say.
 
 
 Limits
@@ -1233,13 +1438,21 @@ Limits
   Identifier length                       63          63
   Struct tag / field name length          31          31
   Symbols (variables in scope, functions,
-    macros, and the ConeZ API functions)  256         512
-    #include <conez_api.h> takes about 140 of them, which leaves a
-    program about 115 names of its own on the device, 370 standalone
+    macros, and the ConeZ API functions
+    the program calls)                    256         512
+    #include <conez_api.h> itself takes none.
   Functions                               16          64
   Parameters per function                 8           8
   Scalar locals per function (WASM
     locals, including compiler temps)     64          256
+    A printf or sscanf holds one temporary per argument while it is
+    compiled, an open switch two.
+  Function calls in one function          128         1024
+  Different function signatures           128         128
+  printf / sscanf arguments               16          16
+  Function size for the device's WASM
+    runtime (see "What the device's
+    WASM runtime takes")                  128 entries 128 entries
   Nested loops/switches                   32          64
   Statement nesting                       40          200
     A loop or if with a braced body counts two: 19 of them inside each
@@ -1249,13 +1462,16 @@ Limits
     takes some: 10 nested parentheses or calls on the device, 98
     standalone.
   #if expression nesting                  16          200
+    On the device the stack check may end one first, at about 12 levels
+    of parentheses (see "Compiling on the device").
   #include nesting                        8           8
-  Macro expansions in progress            32 including open #includes
+  Macros expanding inside each other      32 including open #includes
   Macro expansions per compile            100,000     4,000,000
   Conditional (#if/#ifdef) nesting        32          32
   Struct types / fields per struct        8 / 8       64 / 32
   Struct definitions nested in structs    4           4
   Levels of pointer and array in a type   4           4
+  Array dimensions                        3           3
   One array, struct or frame              24576 bytes
   Data section (globals, static locals,
     strings)                              4088 bytes  16376 bytes
@@ -1263,9 +1479,10 @@ Limits
     frame stack)                          28664 bytes (ends below 0x7000)
   String literal, after concatenation     1021 characters
 
-Going over a limit is a compile error, not a silent truncation. The
-firmware build's lower numbers are what the device's RAM and the shell
-task's stack allow.
+Going over a limit is a compile error that states the limit, not a
+silent truncation, and it is reported once. The firmware build's lower
+numbers are what the device's RAM and the shell task's stack allow.
+`make test-emb` has a program at and one past each of them.
 
 
 Comparison with clang

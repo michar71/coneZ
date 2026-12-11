@@ -32,7 +32,8 @@ TypeInfo type_base_struct(int struct_id) {
 TypeInfo type_pointer(TypeInfo base) {
     TypeInfo t;
     if (base.depth >= MAX_TYPE_DEPTH - 1) {
-        error_at("type nesting too deep");
+        error_fmt("type nesting too deep (pointer levels and array dimensions together: limit %d)",
+                  MAX_TYPE_DEPTH - 1);
         return base;
     }
     /* Shift existing levels up */
@@ -52,7 +53,8 @@ TypeInfo type_pointer(TypeInfo base) {
 TypeInfo type_array(TypeInfo base, int size) {
     TypeInfo t;
     if (base.depth >= MAX_TYPE_DEPTH - 1) {
-        error_at("type nesting too deep");
+        error_fmt("type nesting too deep (pointer levels and array dimensions together: limit %d)",
+                  MAX_TYPE_DEPTH - 1);
         return base;
     }
     if (size <= 0 || size > CW_MAX_OBJECT) {
@@ -127,6 +129,7 @@ int type_alignof(TypeInfo t) {
         if (t.kinds[i] == TYPE_POINTER) return 4;
     switch (t.base) {
     case CT_CHAR: case CT_UCHAR: case CT_VOID: return 1;
+    case CT_SHORT: case CT_USHORT: return 2;
     case CT_LONG_LONG: case CT_ULONG_LONG: case CT_DOUBLE: return 8;
     default: return 4;
     }
@@ -140,6 +143,8 @@ int type_element_size(TypeInfo t) {
         case CT_VOID:           /* void * arithmetic steps by 1, as in GNU C */
         case CT_CHAR:
         case CT_UCHAR: return 1;
+        case CT_SHORT:
+        case CT_USHORT: return 2;
         case CT_INT:
         case CT_UINT: return 4;
         case CT_FLOAT: return 4;
@@ -209,6 +214,21 @@ int type_compatible(TypeInfo a, TypeInfo b) {
     return 1;
 }
 
+/* Mix a type into a running FNV-1a hash: equal for types that
+ * type_compatible() calls the same. */
+uint32_t cw_type_hash(uint32_t h, TypeInfo t) {
+    #define CW_MIX(v) (h = (h ^ (uint32_t)(v)) * 16777619u)
+    CW_MIX(t.depth);
+    CW_MIX(t.base);
+    if (t.base == CT_STRUCT) CW_MIX(t.struct_id + 1);
+    for (int i = 0; i < t.depth; i++) {
+        CW_MIX(t.kinds[i]);
+        if (t.kinds[i] == TYPE_ARRAY) CW_MIX(t.sizes[i]);
+    }
+    #undef CW_MIX
+    return h;
+}
+
 /* ================================================================
  *  Struct type registry
  * ================================================================ */
@@ -223,10 +243,9 @@ int struct_find(const char *tag) {
 int struct_register(const char *tag) {
     int existing = struct_find(tag);
     if (existing >= 0) return existing;
-    if (n_struct_types >= MAX_STRUCT_TYPES) {
-        error_at("too many struct types");
-        return -1;
-    }
+    if (n_struct_types >= MAX_STRUCT_TYPES)
+        cw_fatal("%s:%d: error: too many struct types (limit %d)\n",
+                 src_file ? src_file : "<input>", line_num, MAX_STRUCT_TYPES);
     int id = n_struct_types++;
     StructType *st = &struct_types[id];
     memset(st, 0, sizeof(*st));
@@ -240,10 +259,9 @@ int struct_register(const char *tag) {
 int struct_add_field(int sid, const char *name, TypeInfo t) {
     if (sid < 0 || sid >= n_struct_types) return -1;
     StructType *st = &struct_types[sid];
-    if (st->nfields >= MAX_STRUCT_FIELDS) {
-        error_at("too many fields in struct");
-        return -1;
-    }
+    if (st->nfields >= MAX_STRUCT_FIELDS)
+        cw_fatal("%s:%d: error: too many fields in struct %s (limit %d)\n",
+                 src_file ? src_file : "<input>", line_num, st->tag, MAX_STRUCT_FIELDS);
     /* Field alignment: natural alignment by element size, capped at 4 (wasm i32) */
     int fsize;
     int falign;
@@ -255,13 +273,10 @@ int struct_add_field(int sid, const char *name, TypeInfo t) {
         }
         fsize = struct_types[t.struct_id].size;
         falign = 4;
-    } else if (type_is_array(t)) {
-        fsize = type_sizeof(t);
-        int elem = type_element_size(t);
-        falign = (elem >= 4) ? 4 : (elem >= 2 ? 2 : 1);
     } else {
         fsize = type_sizeof(t);
-        falign = (fsize >= 4) ? 4 : (fsize >= 2 ? 2 : 1);
+        falign = type_alignof(t);
+        if (falign > 4) falign = 4;
     }
     int off = (st->size + (falign - 1)) & ~(falign - 1);
     if (fsize < 0 || fsize > CW_MAX_OBJECT || off > CW_MAX_OBJECT - fsize) {

@@ -32,6 +32,7 @@ extern cw_diag_fn cw_on_error;
 extern cw_diag_fn cw_on_info;
 extern void *cw_cb_ctx;
 extern jmp_buf cw_bail;
+extern const char *cw_include_root;
 
 typedef struct { uint8_t *data; int len, cap; } cw_Buf;
 #define Buf cw_Buf
@@ -126,14 +127,22 @@ bool CompilerWorker::compileCEmbedded(const QString &inputPath, const QString &o
     cw_on_info  = diag_cb;
     cw_cb_ctx   = &ctx;
 
+    // Messages show the script's bare name; a header it #includes is
+    // looked for in the script's own directory, not in the simulator's
+    // working directory.
+    QByteArray fname = filename.toUtf8();
+    QByteArray incRoot = (QFileInfo(inputPath).absolutePath() + "/").toUtf8();
+    cw_include_root = incRoot.constData();
+
     if (setjmp(cw_bail) != 0) {
+        cw_include_root = nullptr;
         c2wasm_reset();
         return false;
     }
 
-    QByteArray fname = filename.toUtf8();
     cw_Buf result = c2wasm_compile_buffer(src.constData(), src.size(), fname.constData());
     int nbytes = result.len;
+    cw_include_root = nullptr;
     c2wasm_reset();
 
     if (nbytes == 0) {

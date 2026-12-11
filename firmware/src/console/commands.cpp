@@ -75,6 +75,7 @@ extern cw_diag_fn cw_on_info;
 extern void *cw_cb_ctx;
 extern jmp_buf cw_bail;
 extern char *cw_stack_floor;
+extern const char *cw_include_root;
 
 typedef struct { uint8_t *data; int len, cap; } cw_Buf;
 cw_Buf c2wasm_compile_buffer(const char *src, int len, const char *filename);
@@ -3827,12 +3828,18 @@ int cmd_compile(int argc, char **argv)
         // nesting depth it cannot afford, instead of running off the end.
         cw_stack_floor = (char *)pxTaskGetStackStart(NULL);
 
+        // The compiler knows the script as "/demo.c" (that is what its
+        // messages show); a header it #includes is opened under the
+        // LittleFS mount point like every other file.
+        cw_include_root = LFS_PREFIX;
+
         cw_Buf result;
         cw_buf_init(&result);
         if (setjmp(cw_bail) == 0) {
             result = c2wasm_compile_buffer(src, slen, path);
         }
         cw_stack_floor = NULL;
+        cw_include_root = NULL;
         free(src);
 
         if (result.len == 0) {

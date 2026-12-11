@@ -26,18 +26,33 @@ drifts from the real code. fwhost puts the real code under the same tests:
 
   cd tools/bas2wasm && make test-host
 
-Two variants are built, matching the two boards:
+Three variants are built. Two match the two boards:
 
   fwhost-dram    d_m3UsePsramMemory=0   Heltec: linear memory in ordinary RAM
   fwhost-psram   d_m3UsePsramMemory=1   ConeZ: first 4 KB in RAM, the rest
                                         through psram_read() / psram_write()
 
-Both are built with AddressSanitizer and UBSan (make SAN= to turn them off),
+and one has the device's wasm3 limits:
+
+  fwhost-dev     as fwhost-dram, with d_m3MaxFunctionStackHeight taken from
+                 firmware/platformio.ini and the constant table and code
+                 page size wasm3 uses on an embedded platform
+
+wasm3 compiles a function with tables of a fixed size. On the desktop they
+are large (2000 entries) and the first two variants run modules a cone
+refuses with "compiling function overran its stack height limit";
+fwhost-dev refuses them too. tools/c2wasm's `make test-emb` uses it to show
+that what the compiler accepts runs with the device's limits.
+
+All are built with AddressSanitizer and UBSan (make SAN= to turn them off),
 so a host import that reads or writes outside its buffers fails the test.
+UBSan also stops a module whose own signed 32-bit arithmetic wraps, in
+wasm3's interpreter (m3_exec.h): on the device that wraps silently, as WASM
+says it should. Such a stop is the rig's, not a fault of the module.
 
 Usage
 -----
-  make                                   builds fwhost-dram and fwhost-psram
+  make                                   builds the three variants
   ./fwhost-dram <fs-root> /prog.wasm
 
 <fs-root> is a directory that stands in for the device's LittleFS: the module

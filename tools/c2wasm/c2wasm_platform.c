@@ -103,13 +103,17 @@ static int diag_format(char *dst, const char *file, int line, const char *label,
         if (n < 0) n = 0;
         if (n > CW_DIAG_MSG_MAX - 2) n = CW_DIAG_MSG_MAX - 2;
     }
-    int m = vsnprintf(dst + n, (size_t)(CW_DIAG_MSG_MAX - n), fmt, ap);
+    int room = CW_DIAG_MSG_MAX - n;
+    int m = vsnprintf(dst + n, (size_t)room, fmt, ap);
     if (m < 0) m = 0;
+    int cut = (m >= room);
     n += m;
     if (n > CW_DIAG_MSG_MAX - 1) n = CW_DIAG_MSG_MAX - 1;
     if (label) {
         if (n > CW_DIAG_MSG_MAX - 2) n = CW_DIAG_MSG_MAX - 2;
         dst[n++] = '\n';
+    } else if (cut && n > 0) {
+        dst[n - 1] = '\n';      /* these bring their own newline: a cut one lost it */
     }
     dst[n] = 0;
     return n;

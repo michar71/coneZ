@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# The c2wasm CR LF test has to keep its line endings.
+tools/c2wasm/test/rv_crlf.c -text

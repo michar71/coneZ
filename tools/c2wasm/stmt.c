@@ -6,9 +6,13 @@
 static void parse_local_decl(void);
 
 static int stmt_depth;
+/* The case values of the switches that are open, innermost last, eight
+ * bytes each: a label is compared with the others of its own switch. */
+static Buf sw_cases;
 
 void stmt_init(void) {
     stmt_depth = 0;
+    buf_free(&sw_cases);
 }
 
 /* ================================================================
@@ -63,6 +67,9 @@ static void data_write(int addr, CType ct, const ConstVal *v) {
     if (addr < CW_DATA_BASE || addr > data_len - size) return;   /* after an earlier error */
     if (ct == CT_CHAR || ct == CT_UCHAR) {
         data_buf[addr] = (char)v->i;
+    } else if (ct == CT_SHORT || ct == CT_USHORT) {
+        int16_t i16v = (int16_t)v->i;
+        memcpy(data_buf + addr, &i16v, 2);
     } else if (ct == CT_FLOAT) {
         float f = (float)v->f;
         memcpy(data_buf + addr, &f, 4);
@@ -280,7 +287,7 @@ static int parse_initializer(Symbol *s, int is_static) {
 
 /* The [N][M]... after a declared name. *incomplete is set when the first
  * dimension is empty ([]): the size then comes from the initializer. */
-static TypeInfo parse_array_dims(TypeInfo elem, int *incomplete) {
+TypeInfo cw_parse_array_dims(TypeInfo elem, int *incomplete) {
     int dims[MAX_TYPE_DEPTH];
     int nd = 0;
     *incomplete = 0;
@@ -297,11 +304,18 @@ static TypeInfo parse_array_dims(TypeInfo elem, int *incomplete) {
             n = 1;
         }
         expect(TOK_RBRACKET);
-        if (nd >= MAX_TYPE_DEPTH) {
-            error_at("too many array dimensions");
+        if (nd >= MAX_TYPE_DEPTH - 1) {
+            if (nd == MAX_TYPE_DEPTH - 1)
+                error_fmt("too many array dimensions (limit %d)", MAX_TYPE_DEPTH - 1);
+            nd = MAX_TYPE_DEPTH;    /* report once; the rest is still parsed */
             continue;
         }
         dims[nd++] = (int)n;
+    }
+    if (nd > MAX_TYPE_DEPTH - 1) nd = MAX_TYPE_DEPTH - 1;
+    if (nd > 0 && elem.depth == 0 && elem.base == CT_VOID) {
+        error_at("an array cannot have elements of type void");
+        elem = type_base(CT_CHAR);
     }
     /* the whole object has to fit, not just each dimension */
     long long total = type_sizeof(elem);
@@ -325,7 +339,7 @@ static void declare_variable(Symbol *s, TypeInfo t, int is_const, int kind,
                              int addr_taken, int prev) {
     int incomplete;
     int have_init = 0;
-    t = parse_array_dims(t, &incomplete);
+    t = cw_parse_array_dims(t, &incomplete);
 
     if (t.depth == 0 && t.base == CT_VOID) {
         error_fmt("variable '%s' has type void", s->name);
@@ -687,12 +701,25 @@ static CW_NOINLINE void stmt_switch(void) {
 
     int has_default = 0;
     int open = 0;       /* an `if` for the current label is open */
+    int case_base = sw_cases.len;
     while (tok != TOK_RBRACE && tok != TOK_EOF) {
         if (tok == TOK_CASE) {
             int64_t v = 0;
             if (open) { emit_end(); open = 0; }
             next_token();
-            (void)cw_parse_const_int("case label", &v);
+            if (cw_parse_const_int("case label", &v)) {
+                /* as it is compared: in the type of the switch value */
+                if (!ctype_is_i64(swt)) v = (int32_t)v;
+                for (int i = case_base; i < sw_cases.len; i += (int)sizeof v) {
+                    int64_t seen;
+                    memcpy(&seen, sw_cases.data + i, sizeof seen);
+                    if (seen != v) continue;
+                    if (v >= INT32_MIN && v <= INT32_MAX) error_fmt("duplicate case value %d", (int)v);
+                    else error_at("duplicate case value");
+                    break;
+                }
+                buf_bytes(&sw_cases, &v, (int)sizeof v);
+            }
             expect(TOK_COLON);
             emit_local_get(matched);
             emit_local_get(sw_local);
@@ -751,6 +778,7 @@ static CW_NOINLINE void stmt_switch(void) {
         emit_end();
     }
     expect(TOK_RBRACE);
+    if (sw_cases.len > case_base) sw_cases.len = case_base;
     ctrl_sp--;
     emit_end();     /* end loop */
     emit_end();     /* end break block */
@@ -778,6 +806,32 @@ static CW_NOINLINE void stmt_return(void) {
     expect(TOK_SEMI);
     emit_return();
     cw_code_swapped();
+}
+
+/* typedef, enum, union, goto: say so, and skip the construct. tok is the
+ * keyword. */
+static void skip_unsupported(void) {
+    int depth = 0;
+    error_fmt("'%s' is not supported", tok_sval);
+    next_token();
+    while (tok != TOK_EOF) {
+        if (tok == TOK_LBRACE) {
+            depth++;
+        } else if (tok == TOK_RBRACE) {
+            if (depth == 0) return;         /* the end of the enclosing block */
+            if (--depth == 0) {
+                /* `typedef struct { ... } name;` goes on to the ';', a
+                 * function with a body ends here */
+                next_token();
+                if (tok != TOK_NAME && tok != TOK_STAR && tok != TOK_SEMI && tok != TOK_COMMA) return;
+                continue;
+            }
+        } else if (tok == TOK_SEMI && depth == 0) {
+            next_token();
+            return;
+        }
+        next_token();
+    }
 }
 
 static void stmt_dispatch(void) {
@@ -839,6 +893,16 @@ static void stmt_dispatch(void) {
         parse_local_decl();
         return;
     }
+    if (tok == TOK_UNSUPPORTED) {
+        skip_unsupported();
+        return;
+    }
+    if (tok == TOK_NAME && cw_lex_peek_colon()) {
+        error_fmt("labels and goto are not supported ('%s:')", tok_sval);
+        next_token();
+        next_token();
+        return;
+    }
 
     /* Expression statement */
     cw_discard(expr());
@@ -889,6 +953,9 @@ static CW_NOINLINE void parse_func_def(TypeInfo ret_type, Symbol *existing, int 
         error_fmt("'%s' redeclared as a different kind of symbol", fname);
         existing = NULL;
     }
+    if (!existing && cw_builtin_called(fname))
+        error_fmt("'%s' was called as the built-in function above: declare your own '%s' "
+                  "before its first use, or give it another name", fname, fname);
 
     /* Parameter list. The parameters become symbols of the function's
      * scope whether this turns out to be a declaration or a definition. */
@@ -896,6 +963,7 @@ static CW_NOINLINE void parse_func_def(TypeInfo ret_type, Symbol *existing, int 
     cur_scope++;
     int first_param_sym = nsym;
     CType ptypes[8];
+    uint32_t sig = 2166136261u;     /* the full parameter types, hashed (FNV-1a) */
     int np = 0;
 
     if (tok != TOK_RPAREN) {
@@ -907,7 +975,8 @@ static CW_NOINLINE void parse_func_def(TypeInfo ret_type, Symbol *existing, int 
             }
             CType pbase = parse_type_spec();
             TypeInfo pt = type_from_spec(pbase);
-            int nptr = parse_ptr_stars(NULL);
+            int p_const = type_had_const;       /* `const int x`; not `const int *x` */
+            int nptr = parse_ptr_stars(&p_const);
             for (int i = 0; i < nptr; i++) pt = type_pointer(pt);
             if (pbase == CT_VOID && nptr == 0 && np == 0 && tok == TOK_RPAREN) break;   /* f(void) */
 
@@ -923,7 +992,8 @@ static CW_NOINLINE void parse_func_def(TypeInfo ret_type, Symbol *existing, int 
             if (tok == TOK_LBRACKET) {
                 /* an array parameter is a pointer to its element */
                 int incomplete;
-                pt = type_decay(parse_array_dims(pt, &incomplete));
+                pt = type_decay(cw_parse_array_dims(pt, &incomplete));
+                p_const = 0;        /* the elements are const, the pointer is not */
             }
             if (pt.depth == 0 && pt.base == CT_STRUCT) {
                 error_at("struct parameters must be passed by pointer");
@@ -938,11 +1008,13 @@ static CW_NOINLINE void parse_func_def(TypeInfo ret_type, Symbol *existing, int 
                 break;
             }
             ptypes[np] = pct;
+            sig = cw_type_hash(sig, pt);
             if (ps) {
                 ps->type_info = pt;
                 ps->ctype = pct;
                 ps->storage = ST_LOCAL;
                 ps->idx = np;
+                ps->is_const = (uint8_t)p_const;
             }
             np++;
         } while (accept(TOK_COMMA));
@@ -955,14 +1027,19 @@ static CW_NOINLINE void parse_func_def(TypeInfo ret_type, Symbol *existing, int 
             error_fmt("function '%s' definition has %d params, declaration had %d",
                       fname, np, existing->param_count);
         } else {
-            for (int i = 0; i < np; i++) {
+            int i;
+            for (i = 0; i < np; i++) {
                 if (existing->param_types[i] != ptypes[i]) {
                     error_fmt("function '%s' param %d type mismatch with declaration", fname, i + 1);
                     break;
                 }
             }
+            /* int * and char * are one CType: the hash tells them apart */
+            if (i == np && func_bufs[existing->idx - IMP_COUNT].param_sig != sig)
+                error_fmt("function '%s' parameter types differ from its declaration "
+                          "(a pointer to a different type)", fname);
         }
-        if (existing->ctype != ret)
+        if (existing->ctype != ret || !type_compatible(existing->type_info, ret_type))
             error_fmt("function '%s' return type differs from its declaration", fname);
     }
 
@@ -993,6 +1070,7 @@ static CW_NOINLINE void parse_func_def(TypeInfo ret_type, Symbol *existing, int 
     cw_unhold(fname);
     fc->return_type = ret;
     fc->nparams = np;
+    fc->param_sig = sig;
     for (int i = 0; i < np; i++) {
         fc->param_ctypes[i] = ptypes[i];
         fc->param_wasm_types[i] = ctype_to_wasm(ptypes[i]);
@@ -1070,6 +1148,11 @@ void parse_top_level(void) {
 
     /* Skip stray semicolons */
     if (tok == TOK_SEMI) { next_token(); return; }
+
+    if (tok == TOK_UNSUPPORTED) {
+        skip_unsupported();
+        return;
+    }
 
     /* a bare name is taken as `int name` (old-style declaration) */
     if (!is_type_keyword(tok) && tok != TOK_NAME) {

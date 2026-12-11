@@ -1936,7 +1936,297 @@ c2wasm CODE REVIEW (2026-12-10) -- 132 findings: 7 critical, 47 high, 54
     disagree), both firmware targets and the simulator built. Not run on
     a cone.
 
+#196 FIXED -- c2wasm lexer and preprocessor, the medium findings (review
+    R55, R56, R59, R60, R61, R62, R63, R65, R67, R68, R69, R71, R72, R108).
+    Both were written again around three rules: a backslash-newline is
+    removed below everything else (where a character is read), a directive
+    is a directive only at the start of a line, and #if is evaluated on
+    the lexer's own tokens instead of by a second, simpler scanner.
+    - A character literal is a signed char: '\xff' is -1, and
+      `c == '\xff'` is true for a char that holds 0xff (R55).
+    - Floating literals no longer depend on the locale (R56). strtod()
+      reads the locale's decimal point, and inside the Qt simulator under
+      a comma-decimal locale "0.75" was 0. The lexer now writes the
+      locale's decimal point into the text it hands to strtod, and the
+      simulator and conez-wasm-run set LC_NUMERIC to "C" after Qt has set
+      the user's locale, for everything else that reads or prints numbers
+      through the C library.
+    - A backslash at the end of a line joins it to the next anywhere: in a
+      // comment, a string, a name, a number, a directive (R59). It used
+      to work only inside #define.
+    - Escapes (R60): \x takes every hex digit that follows and the value
+      has to fit a char ("\x1b[0m" is still ESC [ 0 m; "\x41B" is now an
+      error, write "\x41" "B"); \e, \uXXXX and \UXXXXXXXX (as UTF-8) are
+      known; an unknown escape is a warning instead of silence.
+    - An integer literal too large for unsigned long long is an error; it
+      used to become ULLONG_MAX (R61).
+    - CR LF source files compile like LF ones; every #if in one was
+      "invalid #if expression" (R62).
+    - A string literal over the limit (1021 characters) is reported as
+      "string literal too long", once; it was reported as an unterminated
+      string and the rest of the literal was then read as code (R63).
+    - After a macro was expanded inside a header, messages named the wrong
+      line and file and a later #include was looked up in the wrong
+      directory (R65). Each input now keeps its own position.
+    - Adjacent string literals are joined when one comes from a macro or
+      is __FILE__, __DATE__ or __TIME__ (R67).
+    - `#define SQ(x) ...` is an error ("function-like macros are not
+      supported"). It was dropped without a word: its continuation lines
+      became program text and a function of the same name was called
+      instead (R68).
+    - #if arithmetic is 64 bits wide as in C: 0xFFFFFFFF and 0x80000000
+      are positive, signed values there (R69). They were unsigned, so
+      `#if 0xFFFFFFFF > -1` was false.
+    - Errors instead of silence (R71): an #if / #ifdef still open at the
+      end of its file, a directive that does not exist (#elseif), #line,
+      an #include without "file" or <file>, a '#' in the middle of a
+      line. #pragma once works; any other #pragma is a warning. A macro
+      may have the name of a keyword or type (#define double float).
+    - #if has ?:, evaluates only the side of && || ?: that counts,
+      reports division by zero, and substitutes a macro as text: with
+      `#define E 1 + 2`, `#if E * 2 == 5` is true as in the program; it
+      was evaluated as (1 + 2) * 2 (R72).
+    - Macros nested deeper than the limit (32, including open #includes)
+      are an error that names the macro. Past 16 a global initialiser
+      became 0 and an #if was false, without a message (R108).
+    New predefined macro: __C2WASM__ (1).
+
+#197 FIXED -- c2wasm types: 8- and 16-bit integers, const, qualifiers,
+    array fields (review R73, R74, R95, R106; R57 and R90 completed).
+    - uint8_t, int8_t, uint16_t, int16_t, short and unsigned short are
+      real types (R73). They were 32-bit ints for which sizeof said 1 and
+      2: `uint16_t buf[4]` was 8 bytes long and written 4 bytes at a
+      time, a uint8_t counter never wrapped. They now take 1 and 2 bytes
+      in arrays, structs and memory, wrap at their width when stored
+      (also in a WASM local or global), and are promoted to int in
+      arithmetic. `short` no longer warns.
+    - const (R74): a parameter can be const and is then read-only;
+      `const char *p` is a pointer that may be assigned (it was
+      read-only itself), `char * const p` is not; an element or field of
+      a const array or struct cannot be assigned. Still not checked: a
+      write through a pointer to const, and one const field of a struct
+      that is not const.
+    - inline, register, volatile and restrict are accepted and ignored,
+      and the words of a type may come in any order (`long int`,
+      `int unsigned`). typedef, enum, union, extern, goto and labels are
+      errors that say what is not supported; they used to end in
+      "expected ';'" or `<token>` (R95).
+    - A struct field may be an array of up to three dimensions (R106).
+    - Names (R57): a struct tag or field over 31 characters and an
+      identifier over 63 have been errors since #187; the last place that
+      still cut one (an over-long name in an #if) now reports it too.
+    - `void a[2];` is an error like `void x;` (R90).
+
+#198 FIXED -- c2wasm declarations, expressions and statements: the medium
+    findings that the rewrite for #187-#191 had already closed, now
+    verified one by one against clang, and what was left of them (review
+    R58, R64, R66, R75, R76, R77, R78, R79, R80, R81, R82, R83, R93, R96,
+    R97, R99, R100, R101, R102, R103, R104, R105; R48 completed).
+    Closed by the earlier rewrite, no further change: the switch statement
+    no longer scans its body in advance, which ends R58 (#ifdef after
+    `switch (x) {`, __COUNTER__ counted twice), R64 (a leak when that scan
+    failed) and R96 (more than 256 cases with default not last); global
+    const arrays, `const char *`, several declarators (R66); `void *`
+    parameters (R76); temporaries are reused, so 22 array assignments in
+    one function no longer run out of locals on the device (R78); `i++`
+    followed by an operator (R79); p = malloc(n), p = q++, p = *pp,
+    p = c ? q : 0 (R81); &s.x, &p->x, &a[i].x (R82); switch on a long
+    long (R83); `struct P b = a;` and `*p = a` are errors instead of an
+    alias and a stray pointer (R93); ++ and -- on array elements, fields
+    and *p (R97); &*p (R99); `float g = -0;` and `double g = 1.1f;`
+    (R101); a local whose address is taken, in a recursive function
+    (R102); a[i < n ? i : n - 1] and a[j = 3] (R103); 2-D char arrays
+    from string literals (R104); (*p) = 5, (x) = 9 (R105).
+    Changed now:
+    - A constant expression of any shape is accepted where a constant is
+      needed (R75). The folder keeps three operands, so
+      `int a[1 + 2 * (3 + 4)]`, and any constant with &&, || or ?: whose
+      operands did not fold, was "must be a constant expression". Where
+      a constant is required the compiler now interprets the code it has
+      just generated (const_eval_tail() in expr.c). 150 generated
+      constant expressions: 147 as clang, 2 over the device's nesting
+      limit, 1 stopped by the test runner's sanitizer on arithmetic that
+      wraps at run time (not a difference in the constant).
+    - A definition must match its prototype in the types its pointers
+      point to, for the return type and for each parameter (R77). `int
+      *f(void);` followed by `char *f(void) {...}` was accepted.
+    - A comma expression is not an lvalue: `(x, y) = 1` is an error
+      (R80; -x = 5, !x = 7 and ++arr already were).
+    - A function of the program's own with the name of a built-in one
+      (print, printf, sqrtf, trunc, ...) replaces it from its declaration
+      on; it used to be accepted and never called. Defining it after the
+      built-in was already called is an error (R100).
+    - Two case labels with the same value in one switch are an error.
+      Known-bugs #188 said so for R48, but only a second `default` was
+      caught.
+    - Wording: assigning to an element of a const array said "const
+      variable 'expression'".
+
+#199 FIXED -- c2wasm as a library: headers, API names, clean-up after
+    errors (review R70, R84, R85, R86, R87, R88, R89, R91, R92, R94).
+    - `#include "user.h"` works from the firmware and from the simulator
+      (R88). Neither passed the compiler a path it could open: the
+      firmware passes the shell's name ("/demo.c", the file is at
+      /littlefs/demo.c), the simulator the bare file name. New global
+      cw_include_root: the compiler puts it in front of a header's name
+      when it opens the file. cmd_compile() sets it to the LittleFS mount
+      point, the simulator's CompilerWorker to the script's directory.
+      Messages still show the script's own names. Header paths are
+      normalised (./ and dir/../), so #pragma once and include guards see
+      one file under one name.
+    - #include <conez_api.h> gives the header's constants: true, false,
+      NULL, M_PI, FILE_MODE_*, FILE_SEEK_*, FILE_TYPE_*, WAIT_*,
+      CONEZ_API_VERSION (also in #if; <stdbool.h>, <stddef.h>, <math.h>
+      give theirs). sscanf() is built in, millis64() is known (R87). The
+      API functions are no longer entered into the symbol table by the
+      #include, only when one is used: the include used to take about
+      140 of the device's 256 symbols.
+    - No leak and no open file after a compile that ends in an error,
+      wherever it ends (R70, R86, R89; R85's double free was already
+      gone). The header's FILE is closed before anything can fail, and
+      buffers are either registered (cw_hold) or file-scope and freed by
+      the reset. Checked with a harness that fails each allocation of a
+      compile in turn and then counts heap blocks and open FILEs after
+      c2wasm_reset(): 345 programs, 10,923 fail points, none left.
+    - The assembler checks each call-site record before it patches the
+      call (the opcode before it, the length of the index, the range, the
+      import being in use) and stops with an internal error; it used to
+      read outside its table for a bad record (R84). No such record is
+      known to be produced.
+    - Compiling the same source twice in one process gives the same
+      messages and the same module (R91): `make test-emb` compiles every
+      limit test twice.
+    - The compiler's own arithmetic is clean under UBSan on every test,
+      example and reproduction, both configurations (R92).
+    - c2wasm reads its input in a loop instead of trusting ftell():
+      /dev/stdin or a named pipe as the input file works; it overflowed
+      a zero-length buffer (R94).
+
+#200 FIXED -- c2wasm and the device's limits (review R98, R107).
+    - wasm3 compiles a function with fixed tables and refuses one that
+      needs more ("compiling function overran its stack height limit").
+      The compiler knew nothing of it: with more than 62 int locals, more
+      than 31 double locals or 30 array stores in one function the module
+      compiled, validated, ran on the simulator and fwhost, and could not
+      be loaded with the device's limit (R107). Two changes:
+      (1) the assembler computes an upper bound of what wasm3 needs for
+      each function (m3_check() in assemble.c) and refuses a function
+      over the limit with an error that names it, in every build;
+      (2) the firmware's limit is 128 entries again, by a -D in
+      platformio.ini. wasm3's header gives an ESP32 128, but only where
+      `ESP32` is defined: the Arduino core defined it, ESP-IDF does not,
+      so since the move to pure ESP-IDF (v0.02) the fallback of 64 has
+      applied. Read from the two firmware.elf files: 64 before, 128 now.
+      Cost: 320 bytes of heap while a module is loaded, and 320 bytes
+      more on the WASM task's stack while a module is parsed.
+      With 128 these fit, and run on a build of the runtime with the
+      device's limits (`make test-emb`): 64 int locals, 63 double or long
+      long locals, 64 locals with an 8-argument call, 8-argument calls
+      nested 11 deep, a printf with 16 double arguments and 47 locals,
+      30 array stores, 31 printf calls with a float. The limit is
+      reached by 8 double parameters, 62 double locals and three nested
+      8-argument calls together.
+      Checked: 47,762 generated programs around the limit, the
+      compiler's number against a reference implementation of the same
+      bound (equal in all) and its verdict against wasm3 built with 128
+      and with 64 entries: none accepted that wasm3 refused; at 128 none
+      refused that wasm3 would have taken, at 64 5,249 -- which is why
+      the check alone, without raising the limit, would have refused
+      programs that run today. The bound is not wasm3's own count: right
+      at the limit it can refuse a function wasm3 would still take.
+      tools/fwhost builds fwhost-dev, a runner with the device's wasm3
+      limits (it reads the number from platformio.ini), and `make
+      test-emb` runs programs at the edge on it. The firmware build
+      fails if c2wasm's number and wasm3's differ.
+      The standalone compiler prints "largest function: NAME, N of the
+      device's 128 stack entries" after a compile.
+    - The limits are documented ("Limits" in documentation/c2wasm.txt)
+      and every limit message states its number, once (R98): function
+      calls in one function (128 on the device), struct types (8), fields
+      (8), printf / sscanf arguments (16), array dimensions (3), function
+      signatures (128) did not. `make test-emb` (new) builds the firmware
+      configuration of the compiler for the desktop with ASan and UBSan
+      and has one program at each limit and one past it.
+    - A message longer than the device's 256-character buffer kept no
+      line end and ran into the next one.
+
+#201 CHANGED -- c2wasm: what is different for an existing program after
+    #196-#200.
+    - A struct with uint8_t / int8_t / uint16_t / int16_t / short fields
+      is smaller and laid out as C says: those fields used to take 4
+      bytes each. The same for arrays of them. Code that relied on a
+      uint8_t or uint16_t variable holding more than its range now sees
+      it wrap.
+    - '\xff', '\377' and the like are negative (they were 128..255).
+    - "\x41B" (a hex escape followed by more hex digits) is an error;
+      split the string.
+    - Now errors: a function-like #define; an unknown directive; #line; a
+      missing #endif; a '#' in the middle of a line; typedef / enum /
+      union / extern / goto (they were errors before, with another
+      text); two equal case values; an integer literal that fits no
+      type; a prototype and definition that differ in what a pointer
+      points to; `(a, b) = x`; a function over the device's function-size
+      limit (128 entries; see #200).
+    - `#if` with 0x80000000..0xFFFFFFFF compares as C does (positive).
+      A macro in #if is substituted as text, not as a parenthesised
+      value. Macros more than 32 deep inside each other are an error in
+      an #if too, also in the standalone compiler: its old #if evaluator
+      took 200 there, while program text has stopped at 32 since #187.
+    - A function with some 125 or more int locals (fewer if they are
+      64-bit, or with large calls) compiled with the standalone compiler
+      and ran on the simulator; it is now an error, because no cone could
+      load it (#200).
+    - A function named like a built-in (print, sqrtf, trunc, ...) is now
+      the one that is called.
+    - `short` is 16 bits (it was int, with a warning).
+    - The output for existing tests is byte-identical to before
+      (`make verify` against the #195 baseline), except where a program
+      uses what is listed here.
+    - Firmware RAM: 320 bytes more heap while a WASM module is loaded
+      (#200). The compiler's permanent RAM is 5,252 bytes.
+    New tests: 15 test/rv_*.c (escapes, splices, CR LF, literals, string
+    concatenation, #if, #pragma once, keyword macros, small integers,
+    array fields, qualifiers, API constants, constant expressions,
+    built-in override), 24 reject_*.c, test/run_emb.sh. test/rv_crlf.c
+    keeps its CR LF line endings through .gitattributes.
+    Verified on the final sources: `make test` 240 passed, `make
+    test-runtime` 120 passed, `make diff` 141 agree / 0 differ, `make
+    verify` clean, `make test-emb` 268 passed; every reproduction of the
+    review re-run on the compiler of #195 and on this one (normal,
+    sanitizer and firmware-configuration builds, against clang); 1,001
+    further programs written by two reviewers for these findings, old
+    against new: no program that agreed with clang stopped doing so,
+    except where a new error is the fix (a 64-character name, a function
+    too large for the device, macros 33 deep in an #if); ASan and UBSan
+    clean on 670 tests, examples and reproductions in both
+    configurations; both firmware targets and the simulator built;
+    tools/fwhost and the bas2wasm suites pass with the wasm3 limit
+    changed.
+    Compiler stack on the device, from the frame sizes in the new
+    firmware.elf and the desktop model (documentation/c2wasm.txt,
+    "Compiling on the device"): the parser goes at most 0.8 KB beyond a
+    position that a stack check has approved (the reserve is 3 KB); the
+    largest test needs 3.3 KB below cmd_compile(), the examples 2.0 KB.
+    The new #if evaluator takes 272 bytes for each level of parentheses,
+    so on a cone the stack check ends an #if at about 12 levels, before
+    the limit of 16.
+    Not run on a cone: the function-size limit, the include root on
+    LittleFS and the stack use of the compiler on the shell task are
+    checked on the desktop only.
+
 STILL OPEN / by design:
+    - c2wasm: the low findings of the December 2026 review (R109-R132),
+      and the defects noticed while fixing the others ("Seen while
+      checking, not in this list and not fixed" in
+      documentation/c2wasm-review.txt: unary * on an integer, a float
+      subscript, a string literal as an int initializer, an integer
+      stored to a pointer field or element without a cast). Writes
+      through a pointer to const are not checked. No function-like
+      macros, typedef, enum, union or struct assignment: by design, each
+      is a clear error.
+    - The function-size check of #200 is in c2wasm only. bas2wasm and
+      clang-built modules are not checked against the device's wasm3
+      limit before they are loaded; the loader reports wasm3's error.
     - sscanf of an integer too large for an int differs between the device
       and the simulator/fwhost: the host formatter hands each field to the C
       library's sscanf("%d"), which saturates at LONG_MAX -- 2147483647 on

@@ -18,11 +18,24 @@ $(TARGET): $(OBJS) .buildnum
 %.o: %.c c2wasm.h c2wasm_platform.h
 	$(CC) $(CFLAGS) -DBUILD_NUMBER=$(NEXT_BUILDNUM) -c -o $@ $<
 
+# The compiler as the firmware builds it (C2WASM_EMBEDDED: one translation
+# unit, the device's table sizes and limits), as a desktop program, with
+# the sanitizers on. See test/emb/emb_driver.c.
+EMB_CFLAGS ?= -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Wno-unused-function
+c2wasm-emb: test/emb/emb_driver.c $(SRCS) c2wasm_all.c c2wasm_platform.c c2wasm.h c2wasm_platform.h
+	$(CC) $(EMB_CFLAGS) -I. -I../../firmware/src/wasm -o $@ test/emb/emb_driver.c -lm
+
 .buildnum:
-.PHONY: all clean test test-runtime diff verify .buildnum
+.PHONY: all clean test test-runtime test-emb diff verify .buildnum
 
 test: $(TARGET)
 	@test/run_tests.sh
+
+# The firmware configuration: every test program must compile to the same
+# module as the standalone build (or stop at a stated device limit), and
+# each device limit is tested at and just past its value.
+test-emb: $(TARGET) c2wasm-emb
+	@test/run_emb.sh
 
 # Execution-based tests: compile each .c file with an `// EXPECTED:` block,
 # run it under node's WebAssembly host with stub imports, diff captured
@@ -66,4 +79,4 @@ verify: $(TARGET)
 	echo "All baselines match."
 
 clean:
-	rm -f $(TARGET) $(OBJS)
+	rm -f $(TARGET) c2wasm-emb $(OBJS)

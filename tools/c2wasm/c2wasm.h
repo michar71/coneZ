@@ -262,6 +262,7 @@ enum {
     IMP_MALLOC, IMP_FREE, IMP_CALLOC, IMP_REALLOC,
     IMP_INFLATE_FILE, IMP_INFLATE_FILE_TO_MEM, IMP_INFLATE_MEM,
     IMP_DEFLATE_FILE, IMP_DEFLATE_MEM_TO_FILE, IMP_DEFLATE_MEM,
+    IMP_MILLIS64, IMP_HOST_SSCANF,
     IMP_COUNT
 };
 
@@ -284,6 +285,8 @@ typedef enum {
     CT_UINT,       /* unsigned i32 */
     CT_ULONG_LONG, /* unsigned i64 */
     CT_STRUCT,     /* struct instance — size/layout via struct_id in TypeInfo */
+    CT_SHORT,      /* short / int16_t — i32, 2-byte load/store (sign-extend) */
+    CT_USHORT,     /* unsigned short / uint16_t — i32, 2-byte load/store (zero-extend) */
 } CType;
 
 /* Extended type information for pointers and arrays */
@@ -393,6 +396,25 @@ int struct_find_field(int sid, const char *name);  /* field index, -1 if missing
 #endif
 #define FMT_BUF_ADDR 0xF000
 
+/* What the device's WASM runtime takes. wasm3 compiles a function with
+ * fixed tables: d_m3MaxFunctionStackHeight entries (parameters, locals,
+ * operands) and twice as many value slots, and it refuses a function that
+ * needs more ("compiling function overran its stack height limit" on the
+ * console, when the function is first called). The assembler works out an
+ * upper bound for each function and stops with an error instead of writing
+ * such a module: see m3_check() in assemble.c.
+ *
+ * These two must be the firmware's numbers (firmware/lib/wasm3/src/
+ * m3_config_platforms.h). The firmware build checks that they are, in
+ * firmware/src/wasm/c2wasm_embed.c; the standalone compiler and the
+ * simulator cannot, they have only this. */
+#ifndef CW_M3_STACK_HEIGHT
+#define CW_M3_STACK_HEIGHT  128     /* d_m3MaxFunctionStackHeight */
+#endif
+#ifndef CW_M3_CONST_TABLE
+#define CW_M3_CONST_TABLE   64      /* d_m3MaxConstantTableSize */
+#endif
+
 /* Longest identifier. Longer ones are an error in the lexer, so a name is
  * never stored or compared in a shortened form. */
 #define CW_MAX_IDENT  63
@@ -476,7 +498,6 @@ typedef struct {
     uint8_t is_const;   /* variable is const-qualified */
     uint8_t is_defined; /* function: body compiled. Global: has an initializer */
     uint8_t has_cval;   /* const scalar whose value is known at compile time */
-    uint8_t pp_active;  /* macro: its value is being evaluated by #if (preproc.c) */
     int64_t cval_i;     /* has_cval: integer value (integer types) */
     double  cval_f;     /* has_cval: value (float / double) */
 } Symbol;
@@ -492,6 +513,7 @@ typedef struct {
     int nparams;
     uint8_t param_wasm_types[8];
     CType param_ctypes[8];
+    uint32_t param_sig;  /* hash of the full parameter types (prototype vs definition) */
     int nlocals;
     uint8_t local_types[CW_MAX_LOCALS];
     char *name;          /* function name for export */
@@ -559,9 +581,16 @@ enum {
     TOK_INT8, TOK_INT16, TOK_INT32, TOK_INT64, TOK_SIZE_T,
     TOK_UINT8, TOK_UINT16, TOK_UINT32, TOK_UINT64,
     TOK_SIZEOF,
-    /* preprocessor (returned by preproc layer) */
-    TOK_PP_DONE,  /* preprocessor line consumed, get next token */
+    TOK_QUAL,         /* inline, register, volatile, restrict: accepted and ignored */
+    TOK_EXTERN,       /* not supported; reported, then ignored */
+    TOK_UNSUPPORTED,  /* typedef, enum, union, goto: the word is in tok_sval */
+    TOK_PP_DONE,      /* in a #if only: a character that is not part of any token */
 };
+
+/* Headers whose constants are defined (cw_hdr_consts): conez_api.h defines
+ * them all, the standard headers the ones C puts there. */
+enum { CW_HDR_API = 1, CW_HDR_BOOL = 2, CW_HDR_NULL = 4, CW_HDR_MATH = 8 };
+extern int cw_hdr_consts;
 
 /* ================================================================
  *  Global Compiler State
@@ -600,6 +629,7 @@ extern int tok_ival;
 extern int64_t tok_i64;
 extern int tok_int_is_64;
 extern int tok_int_unsigned;
+extern int cw_tok_int_has_u; /* integer literal written with a U suffix */
 extern float tok_fval;
 extern double tok_dval;      /* double-precision float literal value */
 extern char *tok_sval;       /* string/name value (TOK_SVAL_MAX bytes) */
@@ -670,7 +700,11 @@ static inline int cw_is_ident_start(int c) { return isalpha(c) || c == '_'; }
 static inline int cw_is_ident_char(int c)  { return isalnum(c) || c == '_'; }
 
 static inline int ctype_is_unsigned(CType ct) {
-    return ct == CT_UCHAR || ct == CT_UINT || ct == CT_ULONG_LONG;
+    return ct == CT_UCHAR || ct == CT_USHORT || ct == CT_UINT || ct == CT_ULONG_LONG;
+}
+/* char and short types: held as an i32 that is always in the type's range */
+static inline int ctype_is_small(CType ct) {
+    return ct == CT_CHAR || ct == CT_UCHAR || ct == CT_SHORT || ct == CT_USHORT;
 }
 static inline int ctype_is_i64(CType ct) {
     return ct == CT_LONG_LONG || ct == CT_ULONG_LONG;
@@ -680,6 +714,7 @@ static inline int ctype_is_float(CType ct) {
 }
 static inline int ctype_sizeof(CType ct) {
     if (ct == CT_CHAR || ct == CT_UCHAR || ct == CT_VOID) return 1;
+    if (ct == CT_SHORT || ct == CT_USHORT) return 2;
     if (ct == CT_LONG_LONG || ct == CT_ULONG_LONG || ct == CT_DOUBLE) return 8;
     return 4;
 }
@@ -776,8 +811,10 @@ static inline void emit_i32_raw(int32_t v) {
 static inline void emit_call(int func_idx) {
     buf_byte(CODE, OP_CALL);
     FuncCtx *f = &func_bufs[cur_func];
-    if (f->ncall_fixups >= CW_MAX_FIXUPS) { error_at("too many call sites"); return; }
-    else f->call_fixups[f->ncall_fixups++] = f->code.len;
+    if (f->ncall_fixups >= CW_MAX_FIXUPS)
+        cw_fatal("%s:%d: error: too many function calls in one function (limit %d)\n",
+                 src_file ? src_file : "<input>", line_num, CW_MAX_FIXUPS);
+    f->call_fixups[f->ncall_fixups++] = f->code.len;
     buf_uleb(CODE, func_idx);
     if (func_idx < IMP_COUNT) { if (!cw_no_side_effects) imp_used[func_idx] = 1; }
     else if (cur_func < MAX_FUNCS && func_idx - IMP_COUNT < MAX_FUNCS) {
@@ -804,8 +841,8 @@ static inline void emit_i32_store(int offset) {
     buf_byte(CODE, OP_I32_STORE); buf_uleb(CODE, 2); buf_uleb(CODE, offset);
 }
 /* Load / store a value of C type `ct` at [address on the stack] + offset.
- * Pointers, and anything else that is not a char / 64-bit / float type,
- * are 4-byte i32. */
+ * Pointers, and anything else that is not a char / short / 64-bit / float
+ * type, are 4-byte i32. */
 static inline void emit_load(CType ct, int offset) {
     int op, al;
     if (ct == CT_LONG_LONG || ct == CT_ULONG_LONG) { op = OP_I64_LOAD; al = 3; }
@@ -813,6 +850,8 @@ static inline void emit_load(CType ct, int offset) {
     else if (ct == CT_FLOAT)  { op = OP_F32_LOAD; al = 2; }
     else if (ct == CT_CHAR)   { op = OP_I32_LOAD8_S; al = 0; }
     else if (ct == CT_UCHAR)  { op = OP_I32_LOAD8_U; al = 0; }
+    else if (ct == CT_SHORT)  { op = OP_I32_LOAD16_S; al = 1; }
+    else if (ct == CT_USHORT) { op = OP_I32_LOAD16_U; al = 1; }
     else { op = OP_I32_LOAD; al = 2; }
     buf_byte(CODE, op); buf_uleb(CODE, al); buf_uleb(CODE, offset);
 }
@@ -822,6 +861,7 @@ static inline void emit_store(CType ct, int offset) {
     else if (ct == CT_DOUBLE) { op = OP_F64_STORE; al = 3; }
     else if (ct == CT_FLOAT)  { op = OP_F32_STORE; al = 2; }
     else if (ct == CT_CHAR || ct == CT_UCHAR) { op = OP_I32_STORE8; al = 0; }
+    else if (ct == CT_SHORT || ct == CT_USHORT) { op = OP_I32_STORE16; al = 1; }
     else { op = OP_I32_STORE; al = 2; }
     buf_byte(CODE, op); buf_uleb(CODE, al); buf_uleb(CODE, offset);
 }
@@ -863,6 +903,18 @@ static inline void emit_narrow_s8(void) {
     emit_op(OP_I32_SHR_S);
 }
 
+/* The same for 16 bits (short). */
+static inline void emit_narrow_u16(void) {
+    buf_byte(CODE, OP_I32_CONST); buf_sleb(CODE, 0xFFFF);
+    emit_op(OP_I32_AND);
+}
+static inline void emit_narrow_s16(void) {
+    buf_byte(CODE, OP_I32_CONST); buf_sleb(CODE, 16);
+    emit_op(OP_I32_SHL);
+    buf_byte(CODE, OP_I32_CONST); buf_sleb(CODE, 16);
+    emit_op(OP_I32_SHR_S);
+}
+
 /* Coerce top of wasm stack to i32 (signed target) */
 static inline void emit_coerce_i32(CType from) {
     if (from == CT_FLOAT) emit_op(OP_I32_TRUNC_F32_S);
@@ -872,9 +924,9 @@ static inline void emit_coerce_i32(CType from) {
 }
 /* Coerce top of wasm stack to i64 (sign/zero-extend based on source) */
 static inline void emit_coerce_i64(CType from) {
-    if (from == CT_INT || from == CT_CHAR || from == CT_CONST_STR)
+    if (from == CT_INT || from == CT_CHAR || from == CT_SHORT || from == CT_CONST_STR)
         emit_op(OP_I64_EXTEND_I32_S);
-    else if (from == CT_UCHAR || from == CT_UINT)
+    else if (from == CT_UCHAR || from == CT_USHORT || from == CT_UINT)
         emit_op(OP_I64_EXTEND_I32_U);
     else if (from == CT_FLOAT) emit_op(OP_I64_TRUNC_F32_S);
     else if (from == CT_DOUBLE) emit_op(OP_I64_TRUNC_F64_S);
@@ -882,9 +934,9 @@ static inline void emit_coerce_i64(CType from) {
 }
 /* Coerce top of wasm stack to f32 */
 static inline void emit_coerce_f32(CType from) {
-    if (from == CT_INT || from == CT_CHAR || from == CT_CONST_STR)
+    if (from == CT_INT || from == CT_CHAR || from == CT_SHORT || from == CT_CONST_STR)
         emit_op(OP_F32_CONVERT_I32_S);
-    else if (from == CT_UCHAR || from == CT_UINT)
+    else if (from == CT_UCHAR || from == CT_USHORT || from == CT_UINT)
         emit_op(OP_F32_CONVERT_I32_U);
     else if (from == CT_LONG_LONG)
         emit_op(OP_F32_CONVERT_I64_S);
@@ -897,8 +949,9 @@ static inline void emit_coerce_f32(CType from) {
 /* Coerce top of wasm stack to f64 */
 static inline void emit_promote_f64(CType from) {
     if (from == CT_FLOAT) emit_op(OP_F64_PROMOTE_F32);
-    else if (from == CT_INT || from == CT_CHAR || from == CT_CONST_STR) emit_op(OP_F64_CONVERT_I32_S);
-    else if (from == CT_UCHAR || from == CT_UINT) emit_op(OP_F64_CONVERT_I32_U);
+    else if (from == CT_INT || from == CT_CHAR || from == CT_SHORT || from == CT_CONST_STR)
+        emit_op(OP_F64_CONVERT_I32_S);
+    else if (from == CT_UCHAR || from == CT_USHORT || from == CT_UINT) emit_op(OP_F64_CONVERT_I32_U);
     else if (from == CT_LONG_LONG) emit_op(OP_F64_CONVERT_I64_S);
     else if (from == CT_ULONG_LONG) emit_op(OP_F64_CONVERT_I64_U);
 }
@@ -920,6 +973,16 @@ static inline void emit_coerce(CType from, CType to) {
         else if (from == CT_DOUBLE) emit_op(OP_I32_TRUNC_F64_S);
         else if (from == CT_LONG_LONG || from == CT_ULONG_LONG) emit_op(OP_I32_WRAP_I64);
         emit_narrow_s8();
+    } else if (to == CT_USHORT) {
+        if (from == CT_FLOAT) emit_op(OP_I32_TRUNC_F32_U);
+        else if (from == CT_DOUBLE) emit_op(OP_I32_TRUNC_F64_U);
+        else if (from == CT_LONG_LONG || from == CT_ULONG_LONG) emit_op(OP_I32_WRAP_I64);
+        if (from != CT_UCHAR) emit_narrow_u16();
+    } else if (to == CT_SHORT) {
+        if (from == CT_FLOAT) emit_op(OP_I32_TRUNC_F32_S);
+        else if (from == CT_DOUBLE) emit_op(OP_I32_TRUNC_F64_S);
+        else if (from == CT_LONG_LONG || from == CT_ULONG_LONG) emit_op(OP_I32_WRAP_I64);
+        if (from != CT_CHAR && from != CT_UCHAR) emit_narrow_s16();
     } else if (to == CT_UINT) {
         /* float→uint: unsigned trunc */
         if (from == CT_FLOAT) emit_op(OP_I32_TRUNC_F32_U);
@@ -927,8 +990,8 @@ static inline void emit_coerce(CType from, CType to) {
         else if (from == CT_LONG_LONG || from == CT_ULONG_LONG) emit_op(OP_I32_WRAP_I64);
         /* CT_INT/CT_CHAR/CT_UCHAR/CT_CONST_STR → already i32 */
     } else if (to == CT_ULONG_LONG) {
-        if (from == CT_UCHAR || from == CT_UINT) emit_op(OP_I64_EXTEND_I32_U);
-        else if (from == CT_INT || from == CT_CHAR || from == CT_CONST_STR)
+        if (from == CT_UCHAR || from == CT_USHORT || from == CT_UINT) emit_op(OP_I64_EXTEND_I32_U);
+        else if (from == CT_INT || from == CT_CHAR || from == CT_SHORT || from == CT_CONST_STR)
             emit_op(OP_I64_EXTEND_I32_S);
         else if (from == CT_FLOAT) emit_op(OP_I64_TRUNC_F32_U);
         else if (from == CT_DOUBLE) emit_op(OP_I64_TRUNC_F64_U);
@@ -962,6 +1025,7 @@ int type_sizeof(TypeInfo t);
 int type_alignof(TypeInfo t);
 TypeInfo type_deref(TypeInfo t);
 int type_compatible(TypeInfo a, TypeInfo b);
+uint32_t cw_type_hash(uint32_t h, TypeInfo t);
 
 /* ================================================================
  *  Cross-file function declarations
@@ -980,12 +1044,27 @@ int cw_input_push_include(char *data, int len, char *path);  /* takes ownership 
 int cw_input_include_depth(void);
 void cw_scan_addr_taken(const char *text, int len);
 int cw_addr_taken(const char *name);
+int cw_lex_ch(void);                  /* the directive parser reads characters... */
+int cw_lex_advance(void);
+int cw_lex_peek(void);
+void cw_lex_pp_begin(void);           /* ...and a #if line's tokens */
+int cw_lex_pp_token(void);
+void cw_lex_pp_end(void);
+int cw_lex_is_predefined(const char *name);   /* __LINE__, __FILE__, ... */
+int cw_macro_defined(const char *name);       /* what #ifdef asks */
+int cw_lex_peek_colon(void);
 
 /* preproc.c */
 void preproc_init(void);
-int preproc_line(void);  /* handle # directives, returns 1 if consumed */
+void preproc_reset(void);
+/* Prefix for the files #include "..." opens (NULL: none). Set by an
+ * embedder before a compile; see pp_include_file(). */
+extern const char *cw_include_root;
+int preproc_line(void);  /* handle the directive at the '#' the lexer is at */
 int preproc_skipping(void);  /* returns 1 if inside #if 0 / #ifdef skip block */
-void register_api_imports(void);
+int cw_pp_file_begin(void);           /* an #include'd file starts / ends: its */
+void cw_pp_file_end(int saved_base);  /* #if ... #endif must balance within it */
+Symbol *cw_api_lookup(const char *name);  /* a conez_api.h function, on first use */
 void set_macro_val(Symbol *s, const char *value);
 
 /* type.c */
@@ -1016,6 +1095,7 @@ int cw_last_expr_is_const_zero(void);
  * converted to `want` (CT_VOID: keep the expression's own type). */
 int cw_parse_const(ConstVal *out, CType want);
 int cw_parse_const_int(const char *what, int64_t *out);
+int cw_builtin_called(const char *name);   /* a builtin (printf, sqrtf, ...) already called? */
 void cw_emit_sym_addr(Symbol *s);         /* push the address of a memory-backed variable */
 void cw_code_swapped(void);               /* call when a function's code Buf is swapped or rewound */
 void cw_code_delete(int pos, int n, int fx_mark);   /* remove n bytes of code at pos */
@@ -1023,6 +1103,7 @@ int cw_tail_const(int start, CType t, ConstVal *out);  /* is the code since `sta
 void cw_emit_zero(CType t);               /* push the zero of a type */
 
 /* stmt.c */
+TypeInfo cw_parse_array_dims(TypeInfo elem, int *incomplete);  /* the [N][M]... of a declarator */
 void parse_top_level(void);
 void parse_block(void);
 void parse_stmt(void);
@@ -1030,6 +1111,7 @@ void stmt_init(void);
 
 /* assemble.c */
 Buf assemble_to_buf(void);
+void assemble_reset(void);
 void assemble(const char *outpath);
 
 /* main.c */

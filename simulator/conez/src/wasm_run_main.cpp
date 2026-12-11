@@ -10,6 +10,7 @@
 // "wasm: running ..." and "wasm: DONE" lines.
 
 #include <QCoreApplication>
+#include <clocale>
 #include <cstdio>
 #include <string>
 
@@ -19,6 +20,10 @@
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);       // the cue engine is a QObject
+    // Qt switches the process to the user's locale. The compilers and the
+    // script runtime read and print numbers with the C library (strtod,
+    // printf): with a comma-decimal locale "0.75" would be read as 0.
+    setlocale(LC_NUMERIC, "C");
     if (argc != 3) {
         fprintf(stderr, "usage: %s <sandbox-dir> </path/inside/sandbox.wasm>\n", argv[0]);
         return 2;

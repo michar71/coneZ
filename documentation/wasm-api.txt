@@ -17,29 +17,40 @@ C modules (Option 1 — c2wasm, no external dependencies):
   ./c2wasm input.c -o output.wasm
 
   c2wasm is a self-contained C-to-WASM compiler that requires only libc.
-  It compiles a C subset (int/float/double/void/char/long long,
-  unsigned int/unsigned long long, const enforcement, static locals,
-  arrays with initializers and compound assignment, tag-based structs
-  with '.'/'->' member access and initializer lists, typed pointers
-  (pointer-to-pointer, arrays of pointers, casts, comparison,
+  It compiles a C subset (int/float/double/void/char/short/long long
+  and their unsigned forms, int8_t..uint64_t, const enforcement, static
+  locals, arrays with initializers and compound assignment, tag-based
+  structs with '.'/'->' member access and initializer lists, typed
+  pointers (pointer-to-pointer, arrays of pointers, casts, comparison,
   arithmetic), address-of, recursion with per-call local arrays, full
-  control flow, full operator precedence, printf,
+  control flow, full operator precedence, printf, sscanf,
   #include <conez_api.h> (angle = compiler-internal) plus
   #include "user_header.h" for real files resolved relative to the
-  source, object-like #define with line continuation, #ifdef, #if with
-  full constant expressions, file I/O, WASM-native and host-imported
-  math) directly to WASM. No typedef, enum, union, function pointers,
-  function-like macros or struct assignment. Useful when clang/LLVM is
-  unavailable. See documentation/c2wasm.txt for the full language
+  source, object-like #define, #ifdef, #if with constant expressions,
+  file I/O, WASM-native and host-imported math) directly to WASM. No
+  typedef, enum, union, function pointers, function-like macros or
+  struct assignment. Useful when clang/LLVM is unavailable. See documentation/c2wasm.txt for the full language
   reference, the memory layout of a compiled module and the limits
   (which are lower when compiling on the device).
 
-  Note: conez_api.h is intercepted to register host imports and is
-  not parsed as a regular header, so its typedef'd names like
-  file_stat_t / dir_entry_t are not visible to c2wasm user code.
-  Re-declare them with an explicit tag (`struct file_stat_t { ... };`)
+  Note: c2wasm does not read conez_api.h. #include <conez_api.h> makes
+  the host functions of this document and the header's constants known
+  (true, false, NULL, M_PI, FILE_MODE_*, FILE_SEEK_*, FILE_TYPE_*,
+  WAIT_*, CONEZ_API_VERSION), and sscanf() and printf() are built in.
+  Not available: the helpers the header implements in C for clang
+  (strlen, memcpy, snprintf, ... -- "C Standard Library Helpers"
+  below), and its typedef'd names like file_stat_t / dir_entry_t.
+  Re-declare those with an explicit tag (`struct file_stat_t { ... };`)
   or put tagged versions in your own header and #include it alongside
-  "conez_api.h".
+  <conez_api.h>.
+
+  c2wasm refuses a function that the device's wasm3 could not compile
+  ("function 'f' is too large for the device ... (limit 128)"); see
+  "What the device's WASM runtime takes" in documentation/c2wasm.txt.
+  A module built with clang is not checked: a function with very many
+  locals fails on the cone the first time it is called, with "compiling
+  function overran its stack height limit". tools/fwhost/fwhost-dev
+  runs a module with the device's limits on the desktop.
 
   c2wasm is also embedded in firmware and the simulator — use
   "compile /file.c" on-device or "run file.c" in the simulator.

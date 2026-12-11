@@ -64,6 +64,12 @@ static void lv_clear(void) {
     lv.is_const = 0;
 }
 
+/* Builtins that have been called (bit = id). A function of the program's
+ * own with the name of a builtin replaces it, but only from its
+ * declaration on: if the builtin was called before that, the program
+ * would silently use both. */
+static uint32_t builtins_called;
+
 void cw_code_swapped(void) {
     fold_reset();
     hint.buf = NULL;
@@ -74,6 +80,7 @@ void expr_init(void) {
     lv_clear();
     lv.type = ex_type;
     expr_depth = 0;
+    builtins_called = 0;
     cw_code_swapped();
 }
 
@@ -177,7 +184,7 @@ static int const_convert(ConstVal *v, CType to) {
     if (from_float) {
         double d = v->f;
         if (d != d) return 0;
-        if (to == CT_UINT || to == CT_UCHAR) {
+        if (to == CT_UINT || to == CT_UCHAR || to == CT_USHORT) {
             if (!(d > -1.0 && d < 4294967296.0)) return 0;
             v->i = (int64_t)(uint32_t)d;
         } else if (to == CT_ULONG_LONG) {
@@ -194,6 +201,8 @@ static int const_convert(ConstVal *v, CType to) {
     switch (to) {
     case CT_CHAR:      v->i = (int64_t)(int8_t)(uint8_t)v->i; break;
     case CT_UCHAR:     v->i = (int64_t)(uint8_t)v->i; break;
+    case CT_SHORT:     v->i = (int64_t)(int16_t)(uint16_t)v->i; break;
+    case CT_USHORT:    v->i = (int64_t)(uint16_t)v->i; break;
     case CT_UINT:      v->i = (int64_t)(uint32_t)v->i; break;
     case CT_LONG_LONG:
     case CT_ULONG_LONG: break;
@@ -242,7 +251,7 @@ void cw_coerce(CType from, CType to) {
  * to lto and rto. */
 static void coerce_pair(CType left, CType lto, CType right, CType rto) {
     int lconv = (left != lto) && (ctype_to_wasm(left) != ctype_to_wasm(lto) ||
-                                  lto == CT_CHAR || lto == CT_UCHAR);
+                                  ctype_is_small(lto));
     if (!lconv) {
         cw_coerce(right, rto);
         return;
@@ -588,6 +597,287 @@ static void scratch_leave(ScratchSave *s, int discard) {
     fold_p = s->p; fold_a = s->a; fold_b = s->b;
 }
 
+/* ================================================================
+ *  Evaluating emitted code
+ *
+ *  The fold slots remember the last three constants, which folds almost
+ *  every constant expression while it is parsed. One with more operands
+ *  pending than that -- 1 + 2 * (3 + 4) -- ends up as a few instructions
+ *  instead of one constant. Where the language needs a constant (an array
+ *  size, a case label, a file-scope initializer) those instructions are
+ *  run here: constants, arithmetic, comparisons, conversions, the
+ *  temporaries coerce_pair uses, and the if / else / end of && || ?:.
+ *  Anything else is not a constant.
+ * ================================================================ */
+
+typedef struct { uint8_t k; int64_t i; double f; } EvalVal;    /* k: as FoldSlot.valid */
+
+/* i32 / i64 arithmetic and comparison; `n` is the opcode's place in its
+ * group. The result is what the instruction gives at run time; 0 = it
+ * would trap. */
+static int eval_int_arith(int n, int is64, int64_t a, int64_t b, int64_t *r) {
+    uint64_t ua = (uint64_t)a, ub = (uint64_t)b;
+    int bits = is64 ? 64 : 32;
+    int sh = (int)(ub & (uint64_t)(bits - 1));
+    if (!is64) { ua = (uint32_t)ua; ub = (uint32_t)ub; }
+    switch (n) {
+    case 0: *r = (int64_t)(ua + ub); break;
+    case 1: *r = (int64_t)(ua - ub); break;
+    case 2: *r = (int64_t)(ua * ub); break;
+    case 3:
+        if (b == 0 || (b == -1 && a == (is64 ? INT64_MIN : (int64_t)INT32_MIN))) return 0;
+        *r = a / b;
+        break;
+    case 4: if (ub == 0) return 0; *r = (int64_t)(ua / ub); break;
+    case 5: if (b == 0) return 0; *r = (b == -1) ? 0 : a % b; break;
+    case 6: if (ub == 0) return 0; *r = (int64_t)(ua % ub); break;
+    case 7: *r = (int64_t)(ua & ub); break;
+    case 8: *r = (int64_t)(ua | ub); break;
+    case 9: *r = (int64_t)(ua ^ ub); break;
+    case 10: *r = (int64_t)(ua << sh); break;
+    case 11: *r = (a < 0) ? ~(~a >> sh) : (a >> sh); break;
+    case 12: *r = (int64_t)(ua >> sh); break;
+    default: return 0;
+    }
+    if (!is64) *r = (int64_t)(int32_t)(uint32_t)*r;
+    return 1;
+}
+
+static int eval_int_cmp(int n, int is64, int64_t a, int64_t b) {
+    uint64_t ua = (uint64_t)a, ub = (uint64_t)b;
+    if (!is64) { ua = (uint32_t)ua; ub = (uint32_t)ub; }
+    switch (n) {
+    case 0: return a == b;
+    case 1: return a != b;
+    case 2: return a < b;
+    case 3: return ua < ub;
+    case 4: return a > b;
+    case 5: return ua > ub;
+    case 6: return a <= b;
+    case 7: return ua <= ub;
+    case 8: return a >= b;
+    default: return ua >= ub;
+    }
+}
+
+/* The conversion instructions, 0xA7..0xBB, through const_convert(). */
+static int eval_convert(uint8_t op, EvalVal *v) {
+    static const struct { uint8_t from_k, to_k, from, to; } conv[] = {
+        {2, 1, CT_LONG_LONG, CT_INT},           /* i32.wrap_i64 */
+        {3, 1, CT_FLOAT, CT_INT},  {3, 1, CT_FLOAT, CT_UINT},
+        {4, 1, CT_DOUBLE, CT_INT}, {4, 1, CT_DOUBLE, CT_UINT},
+        {1, 2, CT_INT, CT_LONG_LONG}, {1, 2, CT_UINT, CT_LONG_LONG},
+        {3, 2, CT_FLOAT, CT_LONG_LONG},  {3, 2, CT_FLOAT, CT_ULONG_LONG},
+        {4, 2, CT_DOUBLE, CT_LONG_LONG}, {4, 2, CT_DOUBLE, CT_ULONG_LONG},
+        {1, 3, CT_INT, CT_FLOAT}, {1, 3, CT_UINT, CT_FLOAT},
+        {2, 3, CT_LONG_LONG, CT_FLOAT}, {2, 3, CT_ULONG_LONG, CT_FLOAT},
+        {4, 3, CT_DOUBLE, CT_FLOAT},
+        {1, 4, CT_INT, CT_DOUBLE}, {1, 4, CT_UINT, CT_DOUBLE},
+        {2, 4, CT_LONG_LONG, CT_DOUBLE}, {2, 4, CT_ULONG_LONG, CT_DOUBLE},
+        {3, 4, CT_FLOAT, CT_DOUBLE},
+    };
+    int n = op - OP_I32_WRAP_I64;
+    if (n < 0 || n >= (int)(sizeof(conv) / sizeof(conv[0])) || v->k != conv[n].from_k) return 0;
+    ConstVal c;
+    c.ct = (CType)conv[n].from;
+    c.i = (conv[n].from == CT_UINT) ? (int64_t)(uint32_t)v->i : v->i;
+    c.f = v->f;
+    if (!const_convert(&c, (CType)conv[n].to)) return 0;
+    v->k = conv[n].to_k;
+    v->i = (v->k == 1) ? (int64_t)(int32_t)(uint32_t)c.i : c.i;
+    v->f = c.f;
+    return 1;
+}
+
+/* Is `op` an instruction without immediates that const_eval_tail() runs? */
+static int eval_plain_op(uint8_t op) {
+    return (op >= OP_I32_EQZ && op <= OP_F64_GE) ||
+           (op >= OP_I32_ADD && op <= OP_I32_SHR_U) || (op >= OP_I64_ADD && op <= OP_I64_SHR_U) ||
+           op == OP_F32_ABS || op == OP_F32_NEG || op == OP_F64_ABS || op == OP_F64_NEG ||
+           (op >= OP_F32_ADD && op <= OP_F32_DIV) || (op >= OP_F64_ADD && op <= OP_F64_DIV) ||
+           (op >= OP_I32_WRAP_I64 && op <= OP_F64_PROMOTE_F32);
+}
+
+/* Skip the arm of an `if` that is not taken: from `pos` to just past its
+ * `else` (*at_else = 1) or its `end` (0). The arm has to be code that
+ * could have been run here -- no call, whose call-site record would be
+ * left behind. Returns -1 otherwise. */
+static int eval_skip_arm(const uint8_t *c, int pos, int end, int *at_else) {
+    int depth = 0;
+    while (pos < end) {
+        uint8_t op = c[pos++];
+        if (op == OP_IF) {
+            pos++;
+            depth++;
+        } else if (op == OP_ELSE) {
+            if (depth == 0) { *at_else = 1; return pos; }
+        } else if (op == OP_END) {
+            if (depth == 0) { *at_else = 0; return pos; }
+            depth--;
+        } else if (op == OP_I32_CONST || op == OP_I64_CONST || op == OP_LOCAL_GET ||
+                   op == OP_LOCAL_SET || op == OP_LOCAL_TEE) {
+            while (pos < end && (c[pos] & 0x80)) pos++;
+            pos++;
+        } else if (op == OP_F32_CONST) {
+            pos += 4;
+        } else if (op == OP_F64_CONST) {
+            pos += 8;
+        } else if (!eval_plain_op(op)) {
+            return -1;
+        }
+    }
+    return -1;
+}
+
+/* Run the code from `start` to the end of the function so far. If it is
+ * constant arithmetic that leaves one value, replace it with that
+ * constant (the code then ends in a constant: tail_is_const) and return
+ * 1; otherwise leave it alone and return 0. */
+static CW_NOINLINE int const_eval_tail(int start) {
+    int end = CODE->len, pos = start, sp = 0, nloc = 0, ok = 0, open_ifs = 0;
+    if (end - start < 3 || end - start > 8192) return 0;
+    const uint8_t *c = CODE->data;
+    /* a value takes at least two bytes of code */
+    EvalVal *st = (EvalVal *)cw_malloc(((size_t)(end - start) / 2 + 2) * sizeof(EvalVal));
+    struct { uint32_t idx; EvalVal v; } loc[4];
+    st[0].k = 0; st[0].i = 0; st[0].f = 0.0;
+
+    while (pos < end) {
+        uint8_t op = c[pos++];
+        if (op == OP_I32_CONST || op == OP_I64_CONST || op == OP_LOCAL_GET ||
+            op == OP_LOCAL_SET || op == OP_LOCAL_TEE) {
+            uint64_t u = 0;
+            int shift = 0, b;
+            do {
+                if (pos >= end || shift > 63) goto done;
+                b = c[pos++];
+                u |= (uint64_t)(b & 0x7F) << shift;
+                shift += 7;
+            } while (b & 0x80);
+            if (op == OP_I32_CONST || op == OP_I64_CONST) {
+                if (shift < 64 && (b & 0x40)) u |= ~(uint64_t)0 << shift;   /* sign-extend */
+                st[sp].k = (op == OP_I32_CONST) ? 1 : 2;
+                st[sp].i = (op == OP_I32_CONST) ? (int64_t)(int32_t)(uint32_t)u : (int64_t)u;
+                st[sp].f = 0.0;
+                sp++;
+            } else if (op == OP_LOCAL_GET) {
+                int j = 0;
+                while (j < nloc && loc[j].idx != (uint32_t)u) j++;
+                if (j == nloc) goto done;       /* a real variable */
+                st[sp++] = loc[j].v;
+            } else {
+                int j = 0;
+                if (sp < 1) goto done;
+                while (j < nloc && loc[j].idx != (uint32_t)u) j++;
+                if (j == 4) goto done;
+                if (j == nloc) nloc++;
+                loc[j].idx = (uint32_t)u;
+                loc[j].v = st[sp - 1];
+                if (op == OP_LOCAL_SET) sp--;
+            }
+        } else if (op == OP_F32_CONST) {
+            float f;
+            if (pos + 4 > end) goto done;
+            memcpy(&f, c + pos, 4);
+            pos += 4;
+            st[sp].k = 3; st[sp].i = 0; st[sp].f = (double)f;
+            sp++;
+        } else if (op == OP_F64_CONST) {
+            if (pos + 8 > end) goto done;
+            st[sp].k = 4; st[sp].i = 0;
+            memcpy(&st[sp].f, c + pos, 8);
+            pos += 8;
+            sp++;
+        } else if (op == OP_IF) {
+            /* the condition picks the arm that is run */
+            if (sp < 1 || st[sp - 1].k != 1 || pos >= end) goto done;
+            pos++;                      /* the block type */
+            sp--;
+            if (st[sp].i != 0) {
+                open_ifs++;
+            } else {
+                int at_else = 0;
+                pos = eval_skip_arm(c, pos, end, &at_else);
+                if (pos < 0) goto done;
+                if (at_else) open_ifs++;
+            }
+        } else if (op == OP_ELSE) {
+            /* the end of the arm that was run: the other one is not */
+            int at_else = 0;
+            if (open_ifs < 1) goto done;
+            pos = eval_skip_arm(c, pos, end, &at_else);
+            if (pos < 0 || at_else) goto done;
+            open_ifs--;
+        } else if (op == OP_END) {
+            if (open_ifs < 1) goto done;
+            open_ifs--;
+        } else if (op == OP_I32_EQZ || op == OP_I64_EQZ) {
+            if (sp < 1 || st[sp - 1].k != (op == OP_I32_EQZ ? 1 : 2)) goto done;
+            st[sp - 1].i = (st[sp - 1].i == 0);
+            st[sp - 1].k = 1;
+        } else if (op == OP_F32_NEG || op == OP_F64_NEG || op == OP_F32_ABS || op == OP_F64_ABS) {
+            int k = (op == OP_F32_NEG || op == OP_F32_ABS) ? 3 : 4;
+            if (sp < 1 || st[sp - 1].k != k) goto done;
+            st[sp - 1].f = (op == OP_F32_NEG || op == OP_F64_NEG) ? -st[sp - 1].f : fabs(st[sp - 1].f);
+        } else if (op >= OP_I32_WRAP_I64 && op <= OP_F64_PROMOTE_F32) {
+            if (sp < 1 || !eval_convert(op, &st[sp - 1])) goto done;
+        } else {
+            /* the binary operators */
+            EvalVal *a, *b;
+            if (sp < 2) goto done;
+            a = &st[sp - 2];
+            b = &st[sp - 1];
+            if (a->k != b->k) goto done;
+            if ((op >= OP_I32_EQ && op <= OP_I32_GE_U) || (op >= OP_I64_EQ && op <= OP_I64_GE_U)) {
+                int is64 = (op >= OP_I64_EQ);
+                if (a->k != (is64 ? 2 : 1)) goto done;
+                a->i = eval_int_cmp(op - (is64 ? OP_I64_EQ : OP_I32_EQ), is64, a->i, b->i);
+                a->k = 1;
+            } else if ((op >= OP_I32_ADD && op <= OP_I32_SHR_U) || (op >= OP_I64_ADD && op <= OP_I64_SHR_U)) {
+                int is64 = (op >= OP_I64_ADD);
+                if (a->k != (is64 ? 2 : 1)) goto done;
+                if (!eval_int_arith(op - (is64 ? OP_I64_ADD : OP_I32_ADD), is64, a->i, b->i, &a->i)) goto done;
+            } else if (op >= OP_F32_EQ && op <= OP_F64_GE) {
+                int is64 = (op >= OP_F64_EQ);
+                int n = op - (is64 ? OP_F64_EQ : OP_F32_EQ);
+                double x = a->f, y = b->f;
+                if (a->k != (is64 ? 4 : 3)) goto done;
+                a->i = (n == 0) ? (x == y) : (n == 1) ? (x != y) : (n == 2) ? (x < y) :
+                       (n == 3) ? (x > y) : (n == 4) ? (x <= y) : (x >= y);
+                a->k = 1;
+                a->f = 0.0;
+            } else if ((op >= OP_F32_ADD && op <= OP_F32_DIV) || (op >= OP_F64_ADD && op <= OP_F64_DIV)) {
+                int is64 = (op >= OP_F64_ADD);
+                int n = op - (is64 ? OP_F64_ADD : OP_F32_ADD);
+                double x = a->f, y = b->f;
+                if (a->k != (is64 ? 4 : 3)) goto done;
+                x = (n == 0) ? x + y : (n == 1) ? x - y : (n == 2) ? x * y : x / y;
+                /* done in double and rounded once, a float result is the
+                 * correctly rounded one (as in try_fold_binop) */
+                a->f = is64 ? x : (double)(float)x;
+            } else {
+                goto done;      /* a call, a load, a branch: not a constant */
+            }
+            sp--;
+        }
+    }
+    ok = (sp == 1 && open_ifs == 0);
+done:
+    {
+        EvalVal r = st[0];
+        cw_free(st);        /* before anything that can end the compile */
+        if (ok) {
+            CODE->len = start;
+            fold_reset();
+            if (r.k == 1) emit_i32_const((int32_t)r.i);
+            else if (r.k == 2) emit_i64_const(r.i);
+            else if (r.k == 3) emit_f32_const((float)r.f);
+            else emit_f64_const(r.f);
+        }
+    }
+    return ok;
+}
+
 /* Parse an operand of the given precedence without generating code.
  * prec 0: a full expression; -1: an assignment-expression; -2: a unary
  * expression. */
@@ -608,10 +898,11 @@ CW_NOINLINE int cw_parse_const(ConstVal *out, CType want) {
     scratch_enter(&s, 0);
     CType t = assignment_expr();
     int ok = 0;
-    if (t != CT_VOID && t != CT_STRUCT && tail_is_const() && fold_b.buf_start == 0) {
+    if (t != CT_VOID && t != CT_STRUCT &&
+        ((tail_is_const() && fold_b.buf_start == 0) || const_eval_tail(0))) {
         ConstVal v = slot_value(&fold_b, t);
         if (ex_type.depth > 0) v.ct = CT_UINT;          /* an address */
-        else if (t == CT_CHAR || t == CT_UCHAR || t == CT_CONST_STR) v.ct = CT_INT;
+        else if (ctype_is_small(t) || t == CT_CONST_STR) v.ct = CT_INT;
         ok = (want == CT_VOID) ? 1 : const_convert(&v, want);
         *out = v;
     }
@@ -707,10 +998,6 @@ static CType rvalue(CType t) {
     return vt;
 }
 
-static const char *lv_name(const LValue *l) {
-    return l->sym ? l->sym->name : "expression";
-}
-
 /* Common checks before writing to an lvalue. Returns 0 if it cannot be
  * written at all. */
 static int lv_writable(const LValue *l, const char *what) {
@@ -719,7 +1006,8 @@ static int lv_writable(const LValue *l, const char *what) {
         return 0;
     }
     if (type_is_array(l->type)) {
-        error_fmt("%s: '%s' is an array", what, lv_name(l));
+        if (l->sym) error_fmt("%s: '%s' is an array", what, l->sym->name);
+        else error_fmt("%s: the object is an array", what);
         return 0;
     }
     if (l->type.depth == 0 && l->type.base == CT_STRUCT) {
@@ -730,8 +1018,10 @@ static int lv_writable(const LValue *l, const char *what) {
         error_fmt("%s: the object has type void", what);
         return 0;
     }
-    if (l->is_const)
-        error_fmt("assignment to const variable '%s'", lv_name(l));
+    if (l->is_const) {
+        if (l->sym) error_fmt("assignment to const variable '%s'", l->sym->name);
+        else error_at("assignment to part of a const array or struct");
+    }
     return 1;
 }
 
@@ -843,9 +1133,11 @@ static CType incdec(int is_inc, int is_post) {
     } else {
         emit_i32_raw(step);
         emit_op(is_inc ? OP_I32_ADD : OP_I32_SUB);
-        /* a char wraps at 8 bits */
+        /* a char wraps at 8 bits, a short at 16 */
         if (vt == CT_UCHAR) emit_narrow_u8();
         else if (vt == CT_CHAR) emit_narrow_s8();
+        else if (vt == CT_USHORT) emit_narrow_u16();
+        else if (vt == CT_SHORT) emit_narrow_s16();
     }
     fold_reset();
 
@@ -911,7 +1203,7 @@ static CW_NOINLINE CType compile_printf_call(void) {
     int nargs = 0;
 
     while (accept(TOK_COMMA)) {
-        if (nargs >= 16) { error_at("too many printf arguments"); break; }
+        if (nargs >= 16) { error_at("too many printf arguments (limit 16)"); break; }
         CType at = assignment_expr();
 
         /* Promote float to double per C rules */
@@ -982,9 +1274,53 @@ static CW_NOINLINE CType compile_print_call(void) {
     return set_scalar(CT_VOID);
 }
 
-/* Builtins: printf, print, and the math functions that are one wasm
- * instruction. Returns 0 if the name is not one. */
-enum { BI_PRINTF = 1, BI_PRINT, BI_MATH };
+/* sscanf(str, fmt, &a, &b, ...) builtin: the pointers go into the argument
+ * block and the host does the conversion, host_sscanf(str, fmt, args). */
+static CW_NOINLINE CType compile_sscanf_call(void) {
+    expect(TOK_LPAREN);
+    int str = cw_tmp_get(WASM_I32), fmt = cw_tmp_get(WASM_I32);
+    cw_coerce(assignment_expr(), CT_INT);
+    emit_local_set(str);
+    expect(TOK_COMMA);
+    cw_coerce(assignment_expr(), CT_INT);
+    emit_local_set(fmt);
+    fold_reset();
+
+    /* every argument is evaluated before any is stored: one of them may
+     * itself use the argument block (a printf or sscanf call) */
+    int arg_locals[16];
+    int nargs = 0;
+    while (accept(TOK_COMMA)) {
+        if (nargs >= 16) { error_at("too many sscanf arguments (limit 16)"); break; }
+        CType at = assignment_expr();
+        if (ctype_to_wasm(at) != WASM_I32 || cw_expr_type().depth == 0)
+            error_at("sscanf arguments must be pointers (use &variable)");
+        cw_coerce(at, CT_INT);
+        arg_locals[nargs] = cw_tmp_get(WASM_I32);
+        emit_local_set(arg_locals[nargs]);
+        nargs++;
+    }
+    expect(TOK_RPAREN);
+    fold_reset();
+    for (int i = 0; i < nargs; i++) {
+        emit_i32_raw(FMT_BUF_ADDR + 4 * i);
+        emit_local_get(arg_locals[i]);
+        emit_i32_store(0);
+        cw_tmp_put(arg_locals[i]);
+    }
+    emit_local_get(str);
+    emit_local_get(fmt);
+    emit_i32_raw(FMT_BUF_ADDR);
+    emit_call(IMP_HOST_SSCANF);
+    cw_tmp_put(str);
+    cw_tmp_put(fmt);
+    return set_scalar(CT_INT);
+}
+
+/* Builtins: printf, print, sscanf, and the math functions that are one
+ * wasm instruction. Returns 0 if the name is not one. */
+enum { BI_PRINTF = 1, BI_PRINT, BI_SSCANF, BI_MATH };
+
 
 static const struct { const char *name; uint8_t opcode; uint8_t is_f64; uint8_t nargs; } math_builtins[] = {
     {"sqrtf",  OP_F32_SQRT,  0, 1}, {"fabsf",  OP_F32_ABS,   0, 1},
@@ -1000,17 +1336,26 @@ static const struct { const char *name; uint8_t opcode; uint8_t is_f64; uint8_t 
 static int builtin_id(const char *name) {
     if (strcmp(name, "printf") == 0) return BI_PRINTF;
     if (strcmp(name, "print") == 0) return BI_PRINT;
+    if (strcmp(name, "sscanf") == 0) return BI_SSCANF;
     for (int i = 0; i < N_MATH_BUILTINS; i++)
         if (strcmp(name, math_builtins[i].name) == 0) return BI_MATH + i;
     return 0;
+}
+
+/* Has `name` already been called as a builtin? */
+int cw_builtin_called(const char *name) {
+    int bi = builtin_id(name);
+    return bi && (builtins_called & (1u << bi)) != 0;
 }
 
 /* A call: tok is '(' and the name before it resolved to fn / builtin bi. */
 static CW_NOINLINE CType call_expr(Symbol *fn, int bi) {
     lv_clear();
     if (fn && fn->kind == SYM_FUNC) bi = 0;     /* the program's own function wins */
+    if (bi && !cw_no_side_effects) builtins_called |= 1u << bi;
     if (bi == BI_PRINTF) return compile_printf_call();
     if (bi == BI_PRINT) return compile_print_call();
+    if (bi == BI_SSCANF) return compile_sscanf_call();
     if (bi >= BI_MATH) {
         /* WASM-native math builtins (single opcode, no import needed) */
         int opcode = math_builtins[bi - BI_MATH].opcode;
@@ -1073,7 +1418,6 @@ static CW_NOINLINE CType sizeof_expr(void) {
     if (tok == TOK_LPAREN) {
         next_token();
         if (is_type_keyword(tok)) {
-            int size_tok = tok;  /* remember original token for stdint sizes */
             TypeInfo ty = parse_type_name();
             if (ty.depth > 0) size = type_sizeof(ty);
             else if (ty.base == CT_STRUCT) {
@@ -1081,8 +1425,6 @@ static CW_NOINLINE CType sizeof_expr(void) {
                     size = struct_types[ty.struct_id].size;
                 else { error_at("sizeof incomplete struct"); size = 0; }
             }
-            else if (size_tok == TOK_INT8 || size_tok == TOK_UINT8) size = 1;
-            else if (size_tok == TOK_INT16 || size_tok == TOK_UINT16) size = 2;
             else size = ctype_sizeof(ty.base);
             expect(TOK_RPAREN);
             emit_i32_const(size);
@@ -1297,7 +1639,7 @@ static CType unary_ops(void) {
         next_token();
         CType t = unary_expr();
         if (t == CT_VOID || t == CT_STRUCT) { cw_coerce(t, CT_INT); return set_scalar(CT_INT); }
-        if (t == CT_CHAR || t == CT_UCHAR || t == CT_CONST_STR) t = CT_INT;
+        if (ctype_is_small(t) || t == CT_CONST_STR) t = CT_INT;
         if (tail_is_const()) {
             ConstVal v = slot_value(&fold_b, t);
             if (ctype_is_float(t)) v.f = -v.f;
@@ -1417,7 +1759,7 @@ static CType unary_ops(void) {
     if (tok == TOK_PLUS) {
         next_token();
         CType t = unary_expr();
-        if (t == CT_CHAR || t == CT_UCHAR) t = CT_INT;
+        if (ctype_is_small(t)) t = CT_INT;
         return t;
     }
     return postfix_lv();
@@ -1633,7 +1975,7 @@ void cw_code_delete(int pos, int n, int fx_mark) {
 /* Is everything emitted since `start` a single constant? Then *out is its
  * value as a `t`. */
 int cw_tail_const(int start, CType t, ConstVal *out) {
-    if (!tail_is_const() || fold_b.buf_start != start) return 0;
+    if (!(tail_is_const() && fold_b.buf_start == start) && !const_eval_tail(start)) return 0;
     *out = slot_value(&fold_b, t);
     return 1;
 }
@@ -1762,7 +2104,7 @@ static CW_NOINLINE CType assign_simple(CType lhs_t) {
      * cast; the sole exception is a null pointer constant (integer
      * constant 0). */
     if (L.sym && type_is_pointer(L.type) && ex_type.depth == 0 &&
-        (rhs == CT_INT || rhs == CT_UINT || rhs == CT_CHAR || rhs == CT_UCHAR ||
+        (rhs == CT_INT || rhs == CT_UINT || ctype_is_small(rhs) ||
          rhs == CT_LONG_LONG || rhs == CT_ULONG_LONG) &&
         !cw_last_expr_is_const_zero()) {
         error_fmt("incompatible integer to pointer conversion assigning to '%s' (use an explicit cast)",
@@ -1832,7 +2174,7 @@ static CType expr_lv(void) {
         t = rvalue(t);
         cw_discard(t);
         next_token();
-        t = assignment_lv();
+        t = assignment_expr();      /* `(a, b) = 1` is not C: the result is a value */
     }
     return t;
 }
