@@ -1,4 +1,7 @@
 /* Test compound assignment for complex lvalues (fix 9) */
+// EXPECTED:
+// 334
+#include <conez_api.h>
 
 int arr[4];
 
@@ -23,6 +26,7 @@ int setup() {
 
     int sum = arr[0] + arr[1] + arr[2] + arr[3];
     /* 115 + 17 + 200 + 2 = 334 */
+    print_i32(sum);
     return sum;
 }
 

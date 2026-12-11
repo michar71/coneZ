@@ -7,3 +7,4 @@ void setup(void) {
 
 void loop(void) {
 }
+// ERROR: 4: multi-character character literal not supported

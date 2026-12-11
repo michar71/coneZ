@@ -1,7 +1,8 @@
 /* Test inverse trig and origin imports */
+// HOSTS: node fwhost (the simulator has a mock GPS origin, not 0)
 // EXPECTED:
 // 0.523599
-// 1.047198
+// 1.0472
 // 0.785398
 // 0
 // 0

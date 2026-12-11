@@ -15,3 +15,4 @@ int compute(int x) {
 void loop(void) {
     delay_ms(100);
 }
+// ERROR: 11: function 'compute' definition has 1 params, declaration had 2

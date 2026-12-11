@@ -4,3 +4,4 @@
 static void helper(void) {
     print_i32(42);
 }
+// ERROR: no setup() or loop() function defined

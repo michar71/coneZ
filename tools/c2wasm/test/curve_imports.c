@@ -1,8 +1,8 @@
 /* Test: curve helper imports */
 // EXPECTED:
-// 0
-// 1
-// 200
+// 5
+// 30
+// 30
 #include <conez_api.h>
 
 void setup(void) {

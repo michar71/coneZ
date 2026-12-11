@@ -1,4 +1,8 @@
 /* Test: unsuffixed float literals are double (f64), f-suffixed are float (f32) */
+// EXPECTED:
+// 3.14159265358979 3 6.28318530717958
+// 3.1400001 3 3.1400001
+// 5
 #include <conez_api.h>
 
 void setup(void) {
@@ -17,5 +21,7 @@ void setup(void) {
     /* Trailing dot = double */
     double d = 5.;
 
-    (void)x; (void)y; (void)a; (void)b; (void)c; (void)d;
+    printf("%.15g %.15g %.15g\n", pi, x, y);
+    printf("%.9g %.9g %.9g\n", (double)a, (double)b, (double)c);
+    print_f64(d);
 }

@@ -1,4 +1,11 @@
 /* Test: ConeZ API import calls — LED, GPIO, sensors, time */
+// HOSTS: node fwhost (the simulator has real LEDs, gamma table and clock)
+// EXPECTED:
+// 0
+// 128
+// 0
+// 42
+// 85
 #include <conez_api.h>
 
 void setup(void) {

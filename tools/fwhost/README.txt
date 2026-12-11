@@ -54,6 +54,7 @@ Usage
 -----
   make                                   builds the three variants
   ./fwhost-dram <fs-root> /prog.wasm
+  ./fwhost-dram --loops 1 <fs-root> /prog.wasm
 
 <fs-root> is a directory that stands in for the device's LittleFS: the module
 is loaded from <fs-root>/prog.wasm and a script's OPEN "/x.txt" is
@@ -64,7 +65,13 @@ is loaded from <fs-root>/prog.wasm and a script's OPEN "/x.txt" is
   wasm: DONE
 
 A trap prints the firmware's message, e.g.
-  wasm: setup() error: [trap] unreachable executed (BASIC line 9)
+  wasm: setup() error: [trap] unreachable executed (line 9)
+
+A module with a loop() runs until it is stopped, as on the device (setting
+param 0 to 1 also stops it). `--loops N` stops it after loop() has returned
+N times, and the run ends with "wasm: stopped": the C compiler's runtime
+tests use `--loops 1`, so setup() and then loop() once, as their Node
+harness does.
 
 What is NOT real
 ----------------

@@ -82,7 +82,8 @@ State after the second round: the medium findings (2026-12-10)
 R55-R108 are FIXED: known-bugs #196 (lexer and preprocessor), #197 (types),
 #198 (declarations, expressions, statements), #199 (the compiler as a
 library), #200 (the device's limits), with #201 listing what changed for
-existing programs. R109-R132, the low findings, are OPEN.
+existing programs. R109-R132, the low findings, were OPEN after this
+round; see "State after the third round" below.
 
 About twenty of them needed no new code: the rewrite of the first round
 had closed them, and this round checked each one against its entry (all
@@ -153,6 +154,46 @@ Partly dealt with, still OPEN:
        counts, heap cost, and now what conez_api.h provides: constants
        yes, the C helpers no)
 The other documentation and test findings (R125-R127) were not revisited.
+
+State after the third round: the low findings (2026-12-10)
+----------------------------------------------------------
+R109-R132 are FIXED, so every finding of the review is: known-bugs #202
+(the compiler: error cap, #error lines, setup/loop parameters, buffer
+growth, the standalone command line, prefixed names), #203 (the trap
+message, the device's compile command, the simulator's compile), #204
+(the tests), #205 (the twelve that the earlier rounds had already closed,
+each checked again), with #206 listing what changed for existing
+programs and scripts.
+
+Fixed, but not as the entry suggested:
+  R114 setup() and loop() may still return a value (it is ignored); only
+       parameters are an error
+  R124 a failed compile removes the output file before compiling, rather
+       than writing to a temporary file and renaming it
+  R125 the runtime suite's imports are JavaScript that reproduces the
+       firmware's, and the same tests also run on the firmware's own code
+       (`make test-host`) and on the simulator's (`make test-sim`)
+  R127 every build still takes the next build number; the binary now
+       prints the number in buildnum.txt
+
+How it was checked: each reproduction on the final compiler in the normal
+build, the sanitizer build and the firmware configuration; the runtime
+suite on node, fwhost (both memory layouts) and the simulator with the
+same results; the printf model against the C library on 230,000
+generated cases; the simulator's dynamic symbol table and the binding of
+accept in its libraries (LD_DEBUG). The device's `compile` command with a
+full file system was not tested: nothing was run on a cone.
+
+Seen while checking, not fixed:
+  - bas2wasm's embedded build exports about 20 names without the bw_
+    prefix (stmt, vstack, line_buf, ...); none is a libc name today
+  - the runtime suite does not model stdio buffering (a file_stat of a
+    file still open for writing may see a different size on the device)
+    or the sign of a NaN; its math uses JavaScript's, so results that
+    differ in the last bit print the same with %g but are not compared
+  - glibc prints %#g of a value that rounds up to the next power of ten
+    as "1.e+06"; the harness copies that, and the device's newlib may not
+  - test/baseline/predefined_macros.wasm is no longer compared by anything
 
 
 Index
@@ -4314,7 +4355,7 @@ R108  MEDIUM  limit  lexer.c:397  [FIXED #196]
 LOW
 ---
 
-R109  LOW  rejects-valid  lexer.c:479  [OPEN]
+R109  LOW  rejects-valid  lexer.c:479  [FIXED #205]
     Numeric literals longer than 61 characters are cut into two tokens: a
     valid long constant is rejected with an unrelated message
     Builds: both (standalone and firmware configuration)
@@ -4344,7 +4385,7 @@ R109  LOW  rejects-valid  lexer.c:479  [OPEN]
             print_f64(pi);
         }
 
-R110  LOW  compiler-crash  lexer.c:666  [OPEN]
+R110  LOW  compiler-crash  lexer.c:666  [FIXED #202]
     Error recovery after an unexpected character recurses once per '<bad
     char><comment>' pair (stack overflow in unoptimised builds) and reports
     the following white space and raw bytes as further errors
@@ -4385,7 +4426,7 @@ R110  LOW  compiler-crash  lexer.c:666  [OPEN]
     skip loop, print non-printable bytes only as hex, and stop after a fixed
     number of errors.
 
-R111  LOW  accepts-invalid  preproc.c:803  [OPEN]
+R111  LOW  accepts-invalid  preproc.c:803  [FIXED #205]
     Conditional nesting beyond 32 inside a skipped region: the #else of the
     untracked level flips the innermost tracked level
     Builds: both
@@ -4452,7 +4493,7 @@ R111  LOW  accepts-invalid  preproc.c:803  [OPEN]
         #endif
         /* ... (truncated; 28 more lines) */
 
-R112  LOW  diagnostic  preproc.c:403  [OPEN]
+R112  LOW  diagnostic  preproc.c:403  [FIXED #202]
     Wrong line numbers from the preprocessor: errors inside a macro used in
     #if are reported at line 1; #error/#warning with continuation report the
     last line
@@ -4486,7 +4527,7 @@ R112  LOW  diagnostic  preproc.c:403  [OPEN]
         #if LEVEL
         #endif
 
-R113  LOW  accepts-invalid  expr.c:1792  [OPEN]
+R113  LOW  accepts-invalid  expr.c:1792  [FIXED #205]
     Float '%=' is an error for plain variables but silently compiled to fmod
     for array elements, dereferences and fields; the documentation still says
     it is supported
@@ -4524,7 +4565,7 @@ R113  LOW  accepts-invalid  expr.c:1792  [OPEN]
             printf("%f %d %f\n", darr[0], iarr[0], f);
         }
 
-R114  LOW  accepts-invalid  assemble.c:214  [OPEN]
+R114  LOW  accepts-invalid  assemble.c:214  [FIXED #202]
     `setup`/`loop` are exported whatever their signature; the host calls them
     with no arguments
     Builds: Both (standalone and firmware configuration); clang-built modules
@@ -4550,7 +4591,7 @@ R114  LOW  accepts-invalid  assemble.c:214  [OPEN]
         #include <conez_api.h>
         void setup(int x) { print_i32(x); }
 
-R115  LOW  limit  stmt.c:1423  [OPEN]
+R115  LOW  limit  stmt.c:1423  [FIXED #205]
     Embedded build: defining a forward-declared function fails with "too many
     functions" when the table is exactly full
     Builds: Both: firmware configuration at 16 functions, standalone at 64.
@@ -4593,7 +4634,7 @@ R115  LOW  limit  stmt.c:1423  [OPEN]
         void setup(void) { print_i32(f0(1)); print_i32(f14(1)); }
         int f0(int a) { return a * 100; }
 
-R116  LOW  limit  buf.c:11  [OPEN]
+R116  LOW  limit  buf.c:11  [FIXED #202]
     buf_grow overflows int when the capacity is 2^30 and then loops forever
     Builds: standalone only (needs a >1 GiB code buffer; not reachable in the
     firmware configuration on a real device)
@@ -4614,7 +4655,7 @@ R116  LOW  limit  buf.c:11  [OPEN]
     Fix sketch: Check `b->cap > INT_MAX / 2` (and `need > INT_MAX - b->len`)
     before the first doubling.
 
-R117  LOW  docs  documentation/c2wasm.txt:598  [OPEN]
+R117  LOW  docs  documentation/c2wasm.txt:598  [FIXED #205]
     c2wasm.txt "Memory Layout" describes global scalars as WASM globals; they
     are in linear memory
     Builds: both (documentation; generated layout is identical in standalone
@@ -4660,7 +4701,7 @@ R117  LOW  docs  documentation/c2wasm.txt:598  [OPEN]
             print_i32(ga[0] + s);
         }
 
-R118  LOW  diagnostic  firmware/src/wasm/wasm_wrapper.cpp:323  [OPEN]
+R118  LOW  diagnostic  firmware/src/wasm/wasm_wrapper.cpp:323  [FIXED #203]
     Runtime trap messages label a C module's source line as "BASIC line N"
     Builds: firmware runtime (wasm_wrapper.cpp), for modules from either
     c2wasm build; simulator runtime carries the same text (read, not run)
@@ -4687,7 +4728,7 @@ R118  LOW  diagnostic  firmware/src/wasm/wasm_wrapper.cpp:323  [OPEN]
             a[i] = 1;          /* this is line 26 */
         }
 
-R119  LOW  diagnostic  type.c:177  [OPEN]
+R119  LOW  diagnostic  type.c:177  [FIXED #205]
     Four warnings are written with fprintf(stderr) and bypass the embedder's
     diagnostic callbacks
     Builds: firmware configuration and simulator (embedded builds); standalone
@@ -4714,7 +4755,7 @@ R119  LOW  diagnostic  type.c:177  [OPEN]
     Fix sketch: Replace the four fprintf(stderr, ...) calls with cw_warn(...);
     in standalone builds cw_warn is already defined as fprintf(stderr, ...).
 
-R120  LOW  lifecycle  simulator/conez/src/worker/compiler_worker.cpp:134  [OPEN]
+R120  LOW  lifecycle  simulator/conez/src/worker/compiler_worker.cpp:134  [FIXED #205]
     Simulator: a QByteArray is constructed between setjmp() and the compile
     call, so a fatal error longjmps over a live C++ object
     Builds: simulator only (firmware call site has only plain C locals after
@@ -4740,7 +4781,7 @@ R120  LOW  lifecycle  simulator/conez/src/worker/compiler_worker.cpp:134  [OPEN]
     takes plain pointers and returns the cw_Buf. Evidence note: established
     from the source order of the statements only.
 
-R121  LOW  other  firmware/src/console/commands.cpp:3854  [OPEN]
+R121  LOW  other  firmware/src/console/commands.cpp:3854  [FIXED #203]
     cmd_compile() ignores fread/fwrite/fclose results and can truncate the
     output file name
     Builds: Firmware configuration only: the on-device 'compile' shell
@@ -4770,7 +4811,7 @@ R121  LOW  other  firmware/src/console/commands.cpp:3854  [OPEN]
     size. Evidence note: follows directly from the unchecked calls; no device
     was available.
 
-R122  LOW  diagnostic  stmt.c:603  [OPEN]
+R122  LOW  diagnostic  stmt.c:603  [FIXED #205]
     Errors raised during the switch pre-scan are printed and then discarded:
     the compile prints 'error:' and still succeeds
     Builds: both
@@ -4801,7 +4842,7 @@ R122  LOW  diagnostic  stmt.c:603  [OPEN]
             default: print_i32(2); break; }
         }
 
-R123  LOW  diagnostic  preproc.c:897  [OPEN]
+R123  LOW  diagnostic  preproc.c:897  [FIXED #205]
     #include of a directory: absolute path ends in 'out of memory' after a
     signed overflow, relative path is silently treated as an empty header
     Builds: Standalone desktop tool, and the embedded configuration when it
@@ -4829,7 +4870,7 @@ R123  LOW  diagnostic  preproc.c:897  [OPEN]
     Fix sketch: Check fseek/ftell results, reject sizes above a sane header
     limit, and treat a short or failed fread as an error.
 
-R124  LOW  other  main.c:240  [OPEN]
+R124  LOW  other  main.c:240  [FIXED #202]
     Standalone CLI: failed compile leaves a stale .wasm, output may overwrite
     the source, extra inputs and a bare -o are mishandled
     Builds: standalone only (the embedded build has no main())
@@ -4857,7 +4898,7 @@ R124  LOW  other  main.c:240  [OPEN]
     failure), reject in==out and multiple inputs, and size the default output
     name dynamically.
 
-R125  LOW  tests  test/run_runtime.js:88  [OPEN]
+R125  LOW  tests  test/run_runtime.js:88  [FIXED #204]
     Runtime harness stubs differ from the firmware: printf prints only the
     format string, and four other stubs are wrong
     Builds: test harness only (tools/c2wasm/test)
@@ -4894,7 +4935,7 @@ R125  LOW  tests  test/run_runtime.js:88  [OPEN]
             print_str("cd\n", 3);
         }
 
-R126  LOW  tests  test/run_differential.js:?  [OPEN]
+R126  LOW  tests  test/run_differential.js:?  [FIXED #204]
     27 positive tests can never fail at run time: 24 print nothing and 3 are
     never executed
     Builds: test harness only
@@ -4920,7 +4961,7 @@ R126  LOW  tests  test/run_differential.js:?  [OPEN]
     treat empty output and instantiate errors as failures, and add the missing
     stubs or use the real host.
 
-R127  LOW  tests  test/run_tests.sh:84  [OPEN]
+R127  LOW  tests  test/run_tests.sh:84  [FIXED #204]
     Reject tests pass on any non-zero exit; `make test` rewrites a tracked
     file; verify covers a directory that does not exist
     Builds: build and test infrastructure only
@@ -4948,7 +4989,7 @@ R127  LOW  tests  test/run_tests.sh:84  [OPEN]
     order-only step that runs only when objects change; point the glob at
     ../wasm/examples.
 
-R128  LOW  docs  documentation/c2wasm.txt:377  [OPEN]
+R128  LOW  docs  documentation/c2wasm.txt:377  [FIXED #205]
     c2wasm.txt and AGENTS.md contain statements the compiler contradicts
     Builds: documentation; behaviour checked on standalone, and (b) also on
     the firmware configuration
@@ -4977,7 +5018,7 @@ R128  LOW  docs  documentation/c2wasm.txt:377  [OPEN]
     and the header's constants in the built-in conez_api.h handling or state
     plainly that only the imported functions exist.
 
-R129  LOW  other  lexer.c:736  [OPEN]
+R129  LOW  other  lexer.c:736  [FIXED #202]
     49 compiler globals have no cw_ prefix; the simulator exports c2wasm's
     `accept`, shadowing libc accept() for its shared libraries
     Builds: Qt simulator only (embedded build linked into a dynamically linked
@@ -5007,7 +5048,7 @@ R129  LOW  other  lexer.c:736  [OPEN]
     cw_ prefix (or mark them static in c2wasm_all.c) and add an nm check to
     the build.
 
-R130  LOW  limit  preproc.c:985  [OPEN]
+R130  LOW  limit  preproc.c:985  [FIXED #205]
     #undef never frees its symbol slot: redefining one macro 117 times fills
     the firmware's symbol table
     Builds: both; the firmware configuration reaches it at 117 cycles,
@@ -5028,7 +5069,7 @@ R130  LOW  limit  preproc.c:985  [OPEN]
     empty name before calling add_sym (and free its macro_val in #undef), or
     compact the table when the undefined entry is the last one.
 
-R131  LOW  diagnostic  preproc.c:924  [OPEN]
+R131  LOW  diagnostic  preproc.c:924  [FIXED #205]
     More than 8 nested #include levels: no diagnostic, and __LINE__, file
     names and line numbers are wrong for the rest of the compile
     Builds: both (standalone and firmware configuration; MAX_INCLUDE_DEPTH is
@@ -5054,7 +5095,7 @@ R131  LOW  diagnostic  preproc.c:924  [OPEN]
     at least run the end_pos adjustment loop unconditionally and count the
     unpushed level so the outer frames stay correct.
 
-R132  LOW  limit  main.c:262  [OPEN]
+R132  LOW  limit  main.c:262  [FIXED #202]
     File-name buffers truncate silently: the default output path at 255
     characters and #include names at 127
     Builds: A (default output name): standalone only. B (include name cut at

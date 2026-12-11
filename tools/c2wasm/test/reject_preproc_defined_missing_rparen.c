@@ -10,3 +10,4 @@ void setup(void) {
 
 void loop(void) {
 }
+// ERROR: 4: expected ')' after defined(name

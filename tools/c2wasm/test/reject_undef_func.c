@@ -7,3 +7,4 @@ void setup(void) {
     int r = helper(5);
     print_i32(r);
 }
+// ERROR: function 'helper' declared but not defined

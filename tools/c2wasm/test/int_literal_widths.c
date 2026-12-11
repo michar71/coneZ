@@ -1,4 +1,7 @@
 /* Integer literal width/signedness smoke tests */
+// EXPECTED:
+// -2147483646
+#include <conez_api.h>
 
 unsigned int g_hex_u32 = 0xFFFFFFFF;
 long long g_dec_i64 = 2147483648;
@@ -13,6 +16,7 @@ int setup(void) {
     if (a > 1u) b += 1;
     if (c > 0ULL) b += 1;
 
+    print_i32((int)b);
     return (int)b;
 }
 

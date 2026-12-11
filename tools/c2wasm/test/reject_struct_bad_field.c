@@ -7,3 +7,4 @@ void setup(void) {
     struct pt p;
     p.z = 1;
 }
+// ERROR: 8: struct pt has no field 'z'

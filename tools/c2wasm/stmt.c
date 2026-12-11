@@ -1021,6 +1021,11 @@ static CW_NOINLINE void parse_func_def(TypeInfo ret_type, Symbol *existing, int 
     }
     expect(TOK_RPAREN);
 
+    /* The firmware and the simulator call these two with no arguments: a
+     * parameter would receive whatever the host's stack held. */
+    if (np > 0 && (strcmp(fname, "setup") == 0 || strcmp(fname, "loop") == 0))
+        error_fmt("%s() is called with no arguments: declare it as void %s(void)", fname, fname);
+
     /* Does it agree with an earlier declaration? */
     if (existing) {
         if (existing->param_count != np) {

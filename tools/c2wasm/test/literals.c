@@ -22,11 +22,8 @@
 // 0
 // 92
 // hello
-//
 // with	tab
-//
 // with\backslash
-//
 // part1 part2
 #include <conez_api.h>
 

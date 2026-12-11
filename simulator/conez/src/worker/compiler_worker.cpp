@@ -99,9 +99,15 @@ bool CompilerWorker::compileBasEmbedded(const QString &inputPath, const QString 
         emit error("Cannot write " + outPath);
         return false;
     }
-    out.write(reinterpret_cast<const char *>(result.data), result.len);
+    bool wrote = out.write(reinterpret_cast<const char *>(result.data), result.len) == result.len;
     out.close();
+    if (out.error() != QFileDevice::NoError) wrote = false;
     bw_buf_free(&result);
+    if (!wrote) {
+        out.remove();       // no truncated module to run
+        emit error("Write error on " + outPath);
+        return false;
+    }
 
     emit outputReady(QString("Wrote %1 bytes to %2\n").arg(nbytes).arg(outPath));
     return true;
@@ -156,9 +162,15 @@ bool CompilerWorker::compileCEmbedded(const QString &inputPath, const QString &o
         emit error("Cannot write " + outPath);
         return false;
     }
-    out.write(reinterpret_cast<const char *>(result.data), result.len);
+    bool wrote = out.write(reinterpret_cast<const char *>(result.data), result.len) == result.len;
     out.close();
+    if (out.error() != QFileDevice::NoError) wrote = false;
     cw_buf_free(&result);
+    if (!wrote) {
+        out.remove();       // no truncated module to run
+        emit error("Write error on " + outPath);
+        return false;
+    }
 
     emit outputReady(QString("Wrote %1 bytes to %2\n").arg(nbytes).arg(outPath));
     return true;

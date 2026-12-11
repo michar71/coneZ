@@ -14,3 +14,4 @@ void setup(void) {
 }
 
 void loop(void) {}
+// ERROR: 12: incompatible integer to pointer conversion assigning to 'gp' (use an explicit cast)

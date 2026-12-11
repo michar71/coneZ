@@ -5,3 +5,4 @@ void setup(void) {
     print_i32(1);
 #endif
 }
+// ERROR: 4: division by zero in #if expression

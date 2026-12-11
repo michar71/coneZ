@@ -35,6 +35,11 @@ public:
 
     bool isStopRequested() const { return m_stopRequested; }
 
+    // Stop after loop() has returned this many times (0: run until stopped,
+    // as the GUI does). For conez-wasm-run --loops, which the compilers'
+    // runtime tests use.
+    void setLoopLimit(int n) { m_loopLimit = n; }
+
     // Params (inter-task communication)
     int getParam(int id) const;
     void setParam(int id, int val);
@@ -44,6 +49,7 @@ private:
     volatile bool m_stopRequested = false;
     int m_params[16] = {};
     bool m_batchOutput = true;
+    int m_loopLimit = 0;
 
     // Output batching
     std::mutex m_outputMutex;

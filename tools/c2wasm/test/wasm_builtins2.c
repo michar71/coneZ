@@ -1,4 +1,15 @@
 /* Test: additional WASM-native math builtins */
+// EXPECTED:
+// 3
+// 3
+// 1
+// 2
+// 1
+// 2
+// 3
+// 3
+// -0.5
+// -7.5
 #include <conez_api.h>
 
 void setup(void) {
@@ -16,5 +27,8 @@ void setup(void) {
     float g = fminf(a, truncf(5.5f));
     double h = fmax(b, trunc(-1.2));
 
-    (void)c; (void)d; (void)e; (void)f; (void)g; (void)h;
+    print_f32(a); print_f64(b);
+    print_f32(c); print_f32(d); print_f64(e); print_f64(f);
+    print_f32(g); print_f64(h);
+    print_f32(fminf(-0.5f, 0.25f)); print_f64(fmax(-7.5, -8.0));
 }

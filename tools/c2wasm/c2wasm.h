@@ -395,6 +395,10 @@ int struct_find_field(int sid, const char *name);  /* field index, -1 if missing
 #define CW_MAX_MACRO_EXPANSIONS 4000000
 #endif
 #define FMT_BUF_ADDR 0xF000
+/* A compile stops after this many errors (as clang does by default): a
+ * binary file, or one stray character repeated, would otherwise give one
+ * message per byte. */
+#define CW_MAX_ERRORS 20
 
 /* What the device's WASM runtime takes. wasm3 compiles a function with
  * fixed tables: d_m3MaxFunctionStackHeight entries (parameters, locals,

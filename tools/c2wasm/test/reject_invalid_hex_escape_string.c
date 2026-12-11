@@ -7,3 +7,4 @@ void setup(void) {
 
 void loop(void) {
 }
+// ERROR: 4: \x needs at least one hex digit

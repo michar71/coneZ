@@ -8,3 +8,4 @@ void setup(void) {
     struct pt p;
     p.x = 1;
 }
+// ERROR: 5: redefinition of struct pt

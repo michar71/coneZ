@@ -1,5 +1,8 @@
 /* Test U/UL suffix classification in preprocessor #if (fix 5).
  * Small U-suffixed values must still be classified as unsigned. */
+// EXPECTED:
+// 2
+#include <conez_api.h>
 
 #if 1U
 #define HAS_U 1
@@ -21,6 +24,7 @@
 
 int setup() {
     /* HAS_U=1, ZERO_U=0, HAS_UL=1 */
+    print_i32(HAS_U + ZERO_U + HAS_UL);
     return HAS_U + ZERO_U + HAS_UL;  /* 2 */
 }
 

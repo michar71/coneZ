@@ -1,18 +1,18 @@
 /* Test: printf builtin with various format specifiers */
 // EXPECTED:
-// int: %d
-// negative: %d
-// hex: %x
-// HEX: %X
-// float: %.2f
-// float: %f
-// %d + %d = %d
-// i=%d f=%.1f
-// char: %c
-// str: %s
-// 100%%
-// [%5d]
-// [%-5d]
+// int: 42
+// negative: -7
+// hex: ff
+// HEX: FF
+// float: 3.14
+// float: 1.000000
+// 3 + 4 = 7
+// i=10 f=2.5
+// char: A
+// str: hello
+// 100%
+// [   42]
+// [42   ]
 #include <conez_api.h>
 
 void setup(void) {

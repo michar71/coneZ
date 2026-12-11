@@ -10,3 +10,4 @@ void setup(void) {
 void loop(void) {
     delay_ms(100);
 }
+// ERROR: 7: ternary: one branch is void, the other is not

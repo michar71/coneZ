@@ -107,6 +107,79 @@ extern char *cw_stack_floor;
 #define fold_a         cw_fold_a
 #define fold_b         cw_fold_b
 
+/* Every other function and variable the compiler shares between its files.
+ * Unprefixed, `accept` (lexer.c) was the sockets call's name: the simulator
+ * exported it and libcrypto, libgio and libdbus were bound to the lexer.
+ * test/run_emb.sh fails if an external symbol of the embedded build has
+ * neither the cw_ nor the c2wasm_ prefix -- add a line here for a new one. */
+#define accept               cw_accept
+#define add_data_zeros       cw_add_data_zeros
+#define add_string           cw_add_string
+#define add_sym              cw_add_sym
+#define add_sym_static       cw_add_sym_static
+#define alloc_local          cw_alloc_local
+#define assemble_reset       cw_assemble_reset
+#define assignment_expr      cw_assignment_expr
+#define error_at             cw_error_at
+#define error_fmt            cw_error_fmt
+#define expect               cw_expect
+#define expr_init            cw_expr_init
+#define find_sym             cw_find_sym
+#define find_sym_kind        cw_find_sym_kind
+#define is_type_keyword      cw_is_type_keyword
+#define lex_init             cw_lex_init
+#define lex_reset            cw_lex_reset
+#define next_token           cw_next_token
+#define n_struct_types       cw_n_struct_types
+#define parse_block          cw_parse_block
+#define parse_ptr_stars      cw_parse_ptr_stars
+#define parse_stmt           cw_parse_stmt
+#define parse_top_level      cw_parse_top_level
+#define parse_type_name      cw_parse_type_name
+#define parse_type_spec      cw_parse_type_spec
+#define preproc_init         cw_preproc_init
+#define preproc_line         cw_preproc_line
+#define preproc_reset        cw_preproc_reset
+#define preproc_skipping     cw_preproc_skipping
+#define set_macro_val        cw_set_macro_val
+#define stmt_init            cw_stmt_init
+#define struct_add_field     cw_struct_add_field
+#define struct_find          cw_struct_find
+#define struct_find_field    cw_struct_find_field
+#define struct_register      cw_struct_register
+#define struct_types         cw_struct_types
+#define synchronize          cw_synchronize
+#define tok_dval             cw_tok_dval
+#define tok_fval             cw_tok_fval
+#define tok_i64              cw_tok_i64
+#define tok_int_is_64        cw_tok_int_is_64
+#define tok_int_unsigned     cw_tok_int_unsigned
+#define tok_ival             cw_tok_ival
+#define tok_name             cw_tok_name
+#define tok_slen             cw_tok_slen
+#define tok_sval             cw_tok_sval
+#define type_alignof         cw_type_alignof
+#define type_array           cw_type_array
+#define type_base            cw_type_base
+#define type_base_ctype      cw_type_base_ctype
+#define type_base_struct     cw_type_base_struct
+#define type_compatible      cw_type_compatible
+#define type_decay           cw_type_decay
+#define type_deref           cw_type_deref
+#define type_element_size    cw_type_element_size
+#define type_from_spec       cw_type_from_spec
+#define type_init            cw_type_init
+#define type_is_array        cw_type_is_array
+#define type_is_pointer      cw_type_is_pointer
+#define type_is_scalar       cw_type_is_scalar
+#define type_is_struct       cw_type_is_struct
+#define type_is_struct_ptr   cw_type_is_struct_ptr
+#define type_last_struct_id  cw_type_last_struct_id
+#define type_pointer         cw_type_pointer
+#define type_sizeof          cw_type_sizeof
+#define type_value_ctype     cw_type_value_ctype
+#define warn_fmt             cw_warn_fmt
+
 #else /* standalone */
 
 #include <stdio.h>

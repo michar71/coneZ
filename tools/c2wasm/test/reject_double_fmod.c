@@ -14,3 +14,5 @@ void setup(void) {
 }
 
 void loop(void) {}
+// ERROR: 9: invalid operands to binary '%' (floating-point; '%' requires integer operands)
+// ERROR: 11: invalid operands to binary '%' (floating-point; '%' requires integer operands)

@@ -5,7 +5,7 @@
 // from firmware/src/wasm. Only the hardware is replaced: see README.txt and
 // shim/.
 //
-//   fwhost <fs-root> </path/inside/fs-root.wasm>
+//   fwhost [--loops N] <fs-root> </path/inside/fs-root.wasm>
 //
 // <fs-root> stands in for the device's LittleFS (a script's OPEN "/x.txt" is
 // <fs-root>/x.txt). Everything the script prints goes to stdout, between the
@@ -235,12 +235,35 @@ void wasm_reset_gamma(void) {}      // lives in the (stubbed) LED imports
 // wasm_run() is static in the firmware, so its file is compiled as part of
 // this one. Its FreeRTOS task is never created (shim/freertos/task.h).
 
+// --loops N: stop after loop() has returned N times, as if `stop` had been
+// typed (the run ends with "wasm: stopped"). The device calls loop() until it
+// is stopped, so without this a module with a loop() never ends here. The
+// compilers' test harnesses run setup() and then loop() once.
+static int fwhost_loops = 0;
+static int fwhost_loops_done = 0;
+static M3Result fwhost_call_entry(IM3Function f)
+{
+    M3Result r = m3_CallV(f);
+    if (!r && fwhost_loops > 0 && strcmp(m3_GetFunctionName(f), "loop") == 0 &&
+        ++fwhost_loops_done >= fwhost_loops)
+        wasm_stop_requested = true;
+    return r;
+}
+#define m3_CallV(f) fwhost_call_entry(f)    // the entry-point calls in wasm_run()
+
 #include "../../firmware/src/wasm/wasm_wrapper.cpp"
+
+#undef m3_CallV
 
 int main(int argc, char **argv)
 {
+    if (argc == 5 && strcmp(argv[1], "--loops") == 0) {
+        fwhost_loops = atoi(argv[2]);
+        argv += 2;
+        argc -= 2;
+    }
     if (argc != 3) {
-        fprintf(stderr, "usage: %s <fs-root> </path/inside/fs-root.wasm>\n", argv[0]);
+        fprintf(stderr, "usage: %s [--loops N] <fs-root> </path/inside/fs-root.wasm>\n", argv[0]);
         return 2;
     }
     snprintf(fwhost_fs_root, sizeof(fwhost_fs_root), "%s", argv[1]);

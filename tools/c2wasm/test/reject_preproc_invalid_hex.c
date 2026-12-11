@@ -9,3 +9,4 @@ void setup(void) {
 
 void loop(void) {
 }
+// ERROR: 3: invalid hex literal

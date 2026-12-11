@@ -308,7 +308,9 @@ static void wasm_run(const char *path)
         return;
     }
 
-    // Helper: read current BASIC line from __line global (0 if unavailable)
+    // Helper: the source line the module was at, from its __line global (0 if
+    // it has none). bas2wasm and c2wasm both keep it, so the message names no
+    // language: it used to say "BASIC line" for a C program too.
     auto get_basic_line = [&]() -> int {
         if (!g_line) return 0;
         M3TaggedValue val;
@@ -334,14 +336,14 @@ static void wasm_run(const char *path)
         result = m3_CallV(func_setup);
         if (result) {
             int ln = get_basic_line();
-            if (ln) printfnl(SOURCE_WASM, "wasm: setup() error: %s (BASIC line %d)\n", result, ln);
+            if (ln) printfnl(SOURCE_WASM, "wasm: setup() error: %s (line %d)\n", result, ln);
             else    printfnl(SOURCE_WASM, "wasm: setup() error: %s\n", result);
         } else {
             while (!wasm_stop_requested && get_basic_param(0) != 1) {
                 result = m3_CallV(func_loop);
                 if (result) {
                     int ln = get_basic_line();
-                    if (ln) printfnl(SOURCE_WASM, "wasm: loop() error: %s (BASIC line %d)\n", result, ln);
+                    if (ln) printfnl(SOURCE_WASM, "wasm: loop() error: %s (line %d)\n", result, ln);
                     else    printfnl(SOURCE_WASM, "wasm: loop() error: %s\n", result);
                     break;
                 }
@@ -355,7 +357,7 @@ static void wasm_run(const char *path)
         result = m3_CallV(func_start);
         if (result && result != m3Err_trapExit) {
             int ln = get_basic_line();
-            if (ln) printfnl(SOURCE_WASM, "wasm: %s error: %s (BASIC line %d)\n",
+            if (ln) printfnl(SOURCE_WASM, "wasm: %s error: %s (line %d)\n",
                              m3_GetFunctionName(func_start), result, ln);
             else    printfnl(SOURCE_WASM, "wasm: %s error: %s\n",
                              m3_GetFunctionName(func_start), result);
@@ -366,7 +368,7 @@ static void wasm_run(const char *path)
             result = m3_CallV(func_loop);
             if (result) {
                 int ln = get_basic_line();
-                if (ln) printfnl(SOURCE_WASM, "wasm: loop() error: %s (BASIC line %d)\n", result, ln);
+                if (ln) printfnl(SOURCE_WASM, "wasm: loop() error: %s (line %d)\n", result, ln);
                 else    printfnl(SOURCE_WASM, "wasm: loop() error: %s\n", result);
                 break;
             }
@@ -378,7 +380,7 @@ static void wasm_run(const char *path)
         result = m3_CallV(func_setup);
         if (result) {
             int ln = get_basic_line();
-            if (ln) printfnl(SOURCE_WASM, "wasm: setup() error: %s (BASIC line %d)\n", result, ln);
+            if (ln) printfnl(SOURCE_WASM, "wasm: setup() error: %s (line %d)\n", result, ln);
             else    printfnl(SOURCE_WASM, "wasm: setup() error: %s\n", result);
         }
     }

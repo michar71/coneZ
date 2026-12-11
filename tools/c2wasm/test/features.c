@@ -1,8 +1,7 @@
 /* Feature test: exercises many C language features */
 // EXPECTED:
 // features test: starting
-//
-// frame %d, brightness %.2f
+// frame 1, brightness 0.99
 #include <conez_api.h>
 
 #define MAX_STEPS 16

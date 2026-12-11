@@ -25,10 +25,19 @@ Usage
   ./c2wasm input.c -o output.wasm
   ./c2wasm input.c                   # output defaults to input.wasm
   ./c2wasm --version                 # show version and build number
+  ./c2wasm --help                    # usage
 
 The compiler reads a single .c source file and produces a WASM binary
 that exports setup(), loop(), memory, and __line — matching the ConeZ runtime's
 expected entry points.
+
+One input file per run. The output may not be the input file itself: the
+compiler refuses rather than overwrite the source. A compile that fails
+leaves no module behind -- an older module of that name is removed first,
+and one that could not be written completely (a full disk) is removed --
+so a stale module is never taken for the result. Without -o the module
+goes next to the source, .c replaced by .wasm (or .wasm added), however
+long the path. A compile stops after 20 errors ("too many errors").
 
 
 Source File Structure
@@ -75,9 +84,15 @@ always mean "open and compile a real file". `#include "conez_api.h"`
 exists next to the source.
 
 At least one of setup() or loop() must be defined. Both are exported.
+They take no parameters: the firmware and the simulator call them with no
+arguments, so `void setup(int x)` is an error (a parameter would hold
+whatever the host's stack held). A value setup() returns is ignored.
 
 The exported mutable global `__line` is updated before each parsed
 statement and can be used by hosts for lightweight profiling/debugging.
+The runtime names it when a script traps:
+
+  wasm: setup() error: [trap] out of bounds memory access (line 26)
 
 
 Supported C Features
@@ -526,8 +541,17 @@ Host-imported curve/interpolation:
 ConeZ API Functions
 -------------------
 
-All functions declared in tools/wasm/conez_api.h are available after
-#include <conez_api.h>. These include:
+After #include <conez_api.h> the functions the host provides -- the
+imports declared in tools/wasm/conez_api.h -- are available. The header's
+other content is C code for clang, and c2wasm reads no header file: its
+static inline helpers (strlen, strcmp, strncmp, strchr, memcpy, memmove,
+memset, memcmp, snprintf, sprintf, vsnprintf, atoi, atof, strtol, strtof,
+puts, putchar, abs_i, clamp, clamp255, map_range, sin256, rgb_r/g/b,
+hsv_h/s/v, file_exists) and its function-like macros (abs, print_u8 ..
+print_u64, print_i8, print_i16, va_*) do not exist in c2wasm; write them in
+the program if needed. printf, sscanf, print and the math functions are
+built in (see "Builtins"), and the header's constants are known (see
+"Source File Structure"). The imports:
 
   LED:        led_set_pixel, led_fill, led_show, led_count,
               led_set_pixel_hsv, led_fill_hsv, led_gamma8, led_set_gamma,
@@ -1026,27 +1050,51 @@ Testing
 The test suite is in tools/c2wasm/test/. Run with:
 
   cd tools/c2wasm
-  make test           # structural: compile + wasm-validate
-  make test-runtime   # semantic: execute under node + diff output
+  make test           # structural: compile + wasm-validate, reject tests
+  make test-runtime   # run every test, compare what it prints (node)
+  make test-host      # the same on the firmware's own host code
+  make test-sim       # the same on the simulator's host code
   make diff           # differential: same tests compiled by clang
   make verify         # byte-exact comparison with test/baseline/
   make test-emb       # the firmware configuration of the compiler
 
 `make test` compiles each .c file to .wasm and validates with
-wasm-validate. Reject tests (reject_*.c) verify that the compiler
-correctly reports errors. The four examples in tools/wasm/examples/
-are also compiled.
+wasm-validate. Each reject test (reject_*.c) names the message it must
+produce in `// ERROR:` lines at its end: `// ERROR: 9: undefined variable
+'x'` means stderr must contain "<file>:9: error: undefined variable 'x'";
+a line without a leading number is matched as plain text (for messages
+that have no line). The compiler must exit with status 1: another status
+(a crash) or a sanitizer report fails the test. The lines go at the end of
+the file so that adding one moves no other line. The four examples in
+tools/wasm/examples/ are also compiled, and the command line is checked:
+an output that is the input is refused, one input file, -o without a name,
+--help, no module left after a failed compile, default names for paths
+over 255 characters, a write error (/dev/full).
 
-`make test-runtime` is a complementary node-based harness that runs
-each test file that opens with an `// EXPECTED:` comment block,
-instantiating the WASM with stub imports and diffing the captured
-output against the expected lines. Catches semantic regressions
-(e.g. a fold pass producing a valid but wrong-valued constant) that
-the structural runner can't see. The imports are the harness's own
-JavaScript, not the firmware's code: unlike tools/bas2wasm, there is no
-real-host mode here yet (bas2wasm's `make test-host` / `make test-sim`
-run its tests on the firmware's and the simulator's own imports, see
-tools/fwhost/README.txt). Test format:
+`make test-runtime` runs every positive test and compares what it prints
+with the `// EXPECTED:` block at the top of the file; a test without one
+fails, since it would check nothing. A run is what the device does:
+setup(), then loop() -- once here, where the device calls it until the
+script is stopped -- and a trap ends the run and is part of the output, as
+a last line "TRAP: <message>". The imports are JavaScript that reproduces
+the firmware's code (firmware/src/wasm): the printf / snprintf / sscanf
+formatter of wasm_format.cpp (floating point formatted from the exact
+binary value, ties to even, as the C library does it), print_*, the
+two-tier allocator, the file imports over a fresh directory per test
+(which also holds the module, as /prog.wasm), math, lerp / larp / larpf,
+params and random_int. The hardware imports return the fixed values of
+tools/fwhost's stubs.
+
+`make test-host` runs the same tests on tools/fwhost -- the firmware's own
+wasm3 fork, run sequence and imports compiled for this machine with
+sanitizers, in both memory layouts -- and `make test-sim` on the
+simulator's headless runner (conez-wasm-run). Both are called with
+`--loops 1`, so they too stop after one loop(). The EXPECTED blocks are
+the firmware host's output, and node, fwhost and the simulator give the
+same results. A test whose output depends on the host -- the simulator
+has mock sensors, LEDs and a real clock where the others return fixed
+values -- says so in a `// HOSTS: node fwhost (why)` line ("real" means
+fwhost and sim) and is skipped elsewhere. Test format:
 
     // EXPECTED:
     // 14
@@ -1059,14 +1107,16 @@ The fold_basic/fold_nested/fold_unary/fold_compare/fold_mixed tests
 specifically pin down the constant-folding pass's behavior across
 i32/i64/f32/f64, arithmetic/bitwise/shift/comparison, mixed-type
 promotion, unary minus, and 3-slot nested-subexpression patterns.
-Currently 120 runtime tests. Most EXPECTED blocks were snapshotted from
-known-good compiler output via `node test/run_runtime.js --generate`
-(which writes a block for any clean-running test that lacks one) and
-then spot-checked against the inline `/* N */` intent comments;
-predefined_macros is intentionally excluded (it embeds __DATE__/
-__TIME__/__LINE__, so its output is non-deterministic — structural
-coverage only). Regenerate after an intentional behavior change with
-`--generate` on the affected files.
+Currently 148 runtime tests (146 on the simulator). To add a block to a
+new test, run `node test/run_runtime.js --host ../fwhost/fwhost-dram
+--generate`, and check what it wrote; after an intended change in output,
+`--update name1,name2` rewrites the blocks of the named tests (read the
+diff). `make diff` then shows whether clang agrees. predefined_macros
+checks only the form of __DATE__ and __TIME__; its comment says how to
+refresh its line numbers. (Until December 2026 the harness's printf
+ignored its arguments and its print_str added a newline, and nine
+EXPECTED blocks recorded that; 27 tests printed nothing and so checked
+nothing. See known-bugs #204.)
 
 `make diff` (needs clang with the wasm32 target, and node) compiles every
 positive test with both c2wasm and clang, runs both modules under the
@@ -1074,15 +1124,20 @@ same stub imports and compares what they print. This is the check that
 does not depend on anyone having written the right expected output: a
 snapshot taken from a wrong compiler agrees with that compiler, clang
 does not. Run it after any change to code generation. A test whose
-output depends on addresses is listed in ADDR_SENSITIVE in
-test/run_differential.js and reported as addr-skip; a test clang cannot
-build (c2wasm-only leniency) or whose clang module trips the stub
-harness is reported as clang-skip / run-skip.
+output legitimately differs is listed in ADDR_SENSITIVE in
+test/run_differential.js and reported as addr-skip (predefined_macros,
+whose __STDC_VERSION__ differs, and implicit_return); a test clang cannot
+build (c2wasm-only leniency) or whose clang module cannot run under the
+harness is reported as clang-skip / run-skip with the reason. A test
+where neither module prints anything fails (nothing was compared), as
+does a c2wasm module that cannot run.
 
-`make verify` compares each compiled test and example with the copy in
-test/baseline/. It detects any change in the generated code, wanted or
-not; after an intended change, check the suites above and regenerate
-with test/make_baseline.sh.
+`make verify` compares each compiled test, and the four examples in
+tools/wasm/examples (as ex_*.wasm), with the copy in test/baseline/. It
+detects any change in the generated code, wanted or not; after an
+intended change, check the suites above and regenerate with
+test/make_baseline.sh. predefined_macros is skipped: __DATE__ and
+__TIME__ change its module with every build.
 
 `make test-emb` builds ./c2wasm-emb, the compiler as the firmware has it
 (C2WASM_EMBEDDED: the small tables, the message queue, cw_fatal through
@@ -1101,7 +1156,13 @@ AddressSanitizer and UBSan, and runs test/run_emb.sh:
     with the device's limits (skipped with a note when tools/fwhost has
     not been built);
   - #include "file" the way the firmware and the simulator call the
-    compiler (cw_include_root).
+    compiler (cw_include_root);
+  - the names the embedded build exports: every external symbol must have
+    the cw_ or c2wasm_ prefix (c2wasm_platform.h maps the internal names).
+    The firmware and the simulator link the compiler into one program with
+    bas2wasm, lwIP or Qt and its libraries, and an unprefixed name can
+    take the place of someone else's function: `accept` from the lexer
+    did, in the simulator, for libcrypto, libgio and libdbus.
 Any sanitizer report fails the test it came from.
 
 The test/rv_*.c files are the regression tests for the December 2026
@@ -1165,8 +1226,9 @@ expansion (a macro cycle counts as 0), #if negative macro comparison,
 width/signedness for large decimal/hex and U/L/LL suffix combinations,
 predefined macros (__LINE__/__FILE__/__DATE__/__TIME__/__COUNTER__/__STDC*).
 
-Rejection tests: over-long string literal, void value used, struct used
-as a number, function
+Rejection tests: parameters on setup() or loop(), more than 20 errors, an
+#error continued over two lines (reported at its first line), over-long
+string literal, void value used, struct used as a number, function
 name used as a value, redeclaration in one scope (local, parameter,
 global), a header that includes itself, an identifier over 63
 characters, array sizes out of range, case outside a switch or with a
@@ -1184,7 +1246,9 @@ parenthesis-mismatch in #if, missing operands (unary/binary) in #if,
 empty #if expressions.
 
 Adding a test: create a .c file in test/. Positive tests must compile
-to valid WASM. Files named reject_*.c must fail compilation.
+to valid WASM and print what they compute, with an `// EXPECTED:` block
+(see above). Files named reject_*.c must fail compilation, with the
+messages their `// ERROR:` lines name.
 
 Sanitizer check: the compiler itself should run clean under
 AddressSanitizer and UBSan on every test and example (it does as of
@@ -1201,16 +1265,15 @@ sanitizer flags, scan the diagnostics, then restore the normal build:
     make clean && make
 
 The loop prints nothing when the compiler is clean. Do not rely on
-`make test` for this: a UBSan report does not change the exit code, and
-a reject_* test passes on any non-zero exit, including a sanitizer
-abort. This covers the standalone build; the firmware configuration is
+`make test` for this: a UBSan report while compiling a positive test does
+not change the exit code (reject tests do look for one). This covers the
+standalone build; the firmware configuration is
 covered by `make test-emb`, which is always a sanitizer build. Both
 configurations were clean on every test, example and review
-reproduction after the December 2026 fixes (known-bugs #187-#201).
+reproduction after the December 2026 fixes (known-bugs #187-#206).
 
-Not covered by any target: a trap at run time (the node harness counts
-it as a failure, so there is no test for "recursion past the frame
-stack stops the script"), and anything on real hardware.
+Not covered by any target: anything on real hardware. (A trap at run
+time is part of a test's output, "TRAP: ...", so it can be tested.)
 
 
 Embedded Mode
@@ -1312,10 +1375,11 @@ Firmware embedding:
 
   To fit in DRAM, embedded mode uses smaller tables (see "Limits") and
   allocates them (syms, func_bufs, ctrl_stk, data_buf, struct_types,
-  token buffers, message queue) only during compilation: about 54 KB,
+  token buffers, message queue) only during compilation: about 54 KB
+  (53,636 bytes with the firmware's compiler),
   plus a copy of the source, the names and macro bodies, the code being
   generated and the finished module. About 5.3 KB of RAM is permanent
-  (5252 bytes of .bss/.data in the firmware's map file).
+  (5256 bytes of .bss/.data in the firmware's map file).
 
   The compile CLI command compiles .c files on-device:
 

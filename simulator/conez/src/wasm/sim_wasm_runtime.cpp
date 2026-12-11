@@ -257,7 +257,7 @@ void SimWasmRuntime::run(const std::string &wasmPath)
         return;
     }
 
-    // Look up __line global for BASIC line tracking
+    // Look up the __line global: the source line (BASIC or C) the module is at
     IM3Global g_line = m3_FindGlobal(module, "__line");
     auto get_basic_line = [&]() -> int {
         if (!g_line) return 0;
@@ -299,25 +299,27 @@ void SimWasmRuntime::run(const std::string &wasmPath)
             int ln = get_basic_line();
             if (ln) {
                 char msg[256];
-                snprintf(msg, sizeof(msg), "wasm: setup() error: %s (BASIC line %d)\n", result, ln);
+                snprintf(msg, sizeof(msg), "wasm: setup() error: %s (line %d)\n", result, ln);
                 emitOutput(msg);
             } else {
                 emitOutput(std::string("wasm: setup() error: ") + result + "\n");
             }
         } else {
-            while (!m_stopRequested) {
+            int loops = 0;
+            while (!m_stopRequested && m_params[0] != 1) {   // as the firmware: param 0 = 1 stops it
                 result = m3_CallV(func_loop);
                 if (result) {
                     int ln = get_basic_line();
                     if (ln) {
                         char msg[256];
-                        snprintf(msg, sizeof(msg), "wasm: loop() error: %s (BASIC line %d)\n", result, ln);
+                        snprintf(msg, sizeof(msg), "wasm: loop() error: %s (line %d)\n", result, ln);
                         emitOutput(msg);
                     } else {
                         emitOutput(std::string("wasm: loop() error: ") + result + "\n");
                     }
                     break;
                 }
+                if (m_loopLimit > 0 && ++loops >= m_loopLimit) m_stopRequested = true;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
@@ -327,19 +329,21 @@ void SimWasmRuntime::run(const std::string &wasmPath)
             int ln = get_basic_line();
             if (ln) {
                 char msg[256];
-                snprintf(msg, sizeof(msg), "wasm: error: %s (BASIC line %d)\n", result, ln);
+                snprintf(msg, sizeof(msg), "wasm: error: %s (line %d)\n", result, ln);
                 emitOutput(msg);
             } else {
                 emitOutput(std::string("wasm: error: ") + result + "\n");
             }
         }
     } else if (func_loop) {
-        while (!m_stopRequested) {
+        int loops = 0;
+        while (!m_stopRequested && m_params[0] != 1) {
             result = m3_CallV(func_loop);
             if (result) {
                 emitOutput(std::string("wasm: loop() error: ") + result + "\n");
                 break;
             }
+            if (m_loopLimit > 0 && ++loops >= m_loopLimit) m_stopRequested = true;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     } else if (func_setup) {

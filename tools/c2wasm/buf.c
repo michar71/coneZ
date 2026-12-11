@@ -7,10 +7,15 @@
 void buf_init(Buf *b) { b->data = NULL; b->len = b->cap = 0; }
 
 void buf_grow(Buf *b, int need) {
-    if (b->len + need <= b->cap) return;
-    int nc = b->cap ? b->cap * 2 : 256;
-    while (nc < b->len + need) {
-        if (nc > INT_MAX / 2) cw_fatal("buf_grow: capacity overflow (len=%d need=%d)", b->len, need);
+    if (need <= b->cap - b->len) return;
+    /* Every size is an int: check before anything is added or doubled. */
+    if (need < 0 || need > INT_MAX - b->len)
+        cw_fatal("c2wasm: error: buffer too large (%d + %d bytes)\n", b->len, need);
+    int want = b->len + need;
+    int nc = b->cap ? b->cap : 256;
+    while (nc < want) {
+        if (nc > INT_MAX / 2)
+            cw_fatal("c2wasm: error: buffer too large (%d + %d bytes)\n", b->len, need);
         nc *= 2;
     }
     b->data = cw_realloc(b->data, nc);

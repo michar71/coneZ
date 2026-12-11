@@ -4,6 +4,9 @@
  * - *p = x works correctly (fixes 1+2)
  * - arr[i] = x inside if/else (stack balance)
  */
+// EXPECTED:
+// 794
+#include <conez_api.h>
 
 int arr[4];
 
@@ -37,6 +40,7 @@ int setup() {
     int total = arr[0] + arr[1] + arr[2] + arr[3];
     /* total = 10 + 42 + 300 + 400 = 752 */
 
+    print_i32(total + v);
     return total + v;  /* 752 + 42 = 794 */
 }
 

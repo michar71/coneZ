@@ -5,3 +5,4 @@ void setup(void) {
     int a = 2;
     print_i32(a);
 }
+// ERROR: 5: redeclaration of 'a'

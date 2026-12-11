@@ -5,3 +5,4 @@ void setup(void) {
     case 1: a = 2;
     print_i32(a);
 }
+// ERROR: 5: case/default label must be directly inside a switch body

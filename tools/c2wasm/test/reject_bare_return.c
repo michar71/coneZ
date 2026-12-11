@@ -12,3 +12,4 @@ void setup(void) {
 }
 
 void loop(void) {}
+// ERROR: 7: non-void function 'always_zero' must return a value

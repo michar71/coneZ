@@ -9,3 +9,4 @@ void setup(void) {
     default: print_i32(9);
     }
 }
+// ERROR: 8: duplicate case value 2

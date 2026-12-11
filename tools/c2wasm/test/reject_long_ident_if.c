@@ -6,3 +6,4 @@ void setup(void) {
     print_i32(1);
 #endif
 }
+// ERROR: 5: identifier too long (64 characters, the limit is 63): a23456789012345678901234567890123456789012345678901234567890123...

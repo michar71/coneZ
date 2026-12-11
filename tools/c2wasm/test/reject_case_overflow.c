@@ -6,3 +6,4 @@ void setup(void) {
     case (-2147483647 - 1) / -1: print_i32(1); break;
     }
 }
+// ERROR: 6: case label must be a constant expression

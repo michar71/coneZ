@@ -1,4 +1,7 @@
 /* Test pointer increment scaling by element size (fix 3) */
+// EXPECTED:
+// 80
+#include <conez_api.h>
 
 int arr[4];
 
@@ -26,6 +29,7 @@ int setup() {
     p--;
     int v4 = *p;   /* should be arr[0] = 10 */
 
+    print_i32(v1 + v2 + v3 + v4);
     return v1 + v2 + v3 + v4;  /* 20+30+20+10 = 80 */
 }
 

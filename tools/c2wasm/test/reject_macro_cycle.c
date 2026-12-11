@@ -6,3 +6,4 @@ void setup(void) {
     int x = WIDTH;
     print_i32(x);
 }
+// ERROR: 6: undefined variable 'WIDTH'

@@ -244,5 +244,27 @@ if "$EMB" "$T/fs/demo.c" -o "$T/e.wasm" -f "/demo.c" >"$T/e.txt" 2>&1; then bad 
 else ok "without a root the header is not found (as before)"; fi
 
 echo ""
+echo "--- names the embedded build exports ---"
+# The firmware and the simulator link the compiler into one program with
+# bas2wasm, lwIP or Qt and the libraries Qt loads: an external name without
+# the prefix can take the place of someone else's function (an unprefixed
+# `accept` in lexer.c did, in the simulator). See c2wasm_platform.h.
+if command -v nm >/dev/null 2>&1; then
+    printf '#include "c2wasm_platform.c"\n#include "c2wasm_all.c"\n' > "$T/all.c"
+    if ${CC:-cc} -c -O1 -w -DC2WASM_EMBEDDED -I"$SCRIPT_DIR/.." -I"$SCRIPT_DIR/../../../firmware/src/wasm" \
+           -o "$T/all.o" "$T/all.c" >"$T/cc.txt" 2>&1; then
+        strip_us=cat; [ "$(uname)" = Darwin ] && strip_us="sed s/^_//"
+        un=$(nm -g --defined-only "$T/all.o" | awk '{print $3}' | $strip_us | grep -v '^cw_\|^c2wasm_' | tr '\n' ' ')
+        n=$(nm -g --defined-only "$T/all.o" | wc -l)
+        if [ -z "$un" ]; then ok "all $n external names have the cw_ or c2wasm_ prefix"
+        else bad "external names without the cw_ prefix (add them to c2wasm_platform.h)" "$un"; fi
+    else
+        bad "cannot build the embedded object" "$(cat "$T/cc.txt")"
+    fi
+else
+    echo "  SKIP  nm not installed"
+fi
+
+echo ""
 echo "=== Embedded results: $pass passed, $fail failed ==="
 [ $fail -eq 0 ]

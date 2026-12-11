@@ -777,14 +777,22 @@ void assemble(const char *outpath) {
     Buf out = assemble_to_buf();
     if (had_error) { buf_free(&out); return; }
 
+    /* A failure sets had_error: main() then removes what was written. */
     FILE *fp = fopen(outpath, "wb");
-    if (!fp) { cw_fatal("Cannot open %s for writing\n", outpath); }
-    if ((int)fwrite(out.data, 1, out.len, fp) != out.len) {
-        fclose(fp);
+    if (!fp) {
         buf_free(&out);
-        cw_fatal("Write error on %s\n", outpath);
+        cw_error("c2wasm: cannot open '%s' for writing\n", outpath);
+        had_error = 1;
+        return;
     }
-    fclose(fp);
+    int wrote = (int)fwrite(out.data, 1, out.len, fp) == out.len;
+    if (fclose(fp) != 0) wrote = 0;     /* a full disk may show only here */
+    if (!wrote) {
+        buf_free(&out);
+        cw_error("c2wasm: write error on '%s'\n", outpath);
+        had_error = 1;
+        return;
+    }
     cw_info("Wrote %d bytes to %s\n", out.len, outpath);
 
     /* Count used imports for info message */

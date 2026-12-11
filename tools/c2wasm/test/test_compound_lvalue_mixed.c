@@ -1,5 +1,8 @@
 /* Test compound assignment on array elements with mixed types (fix 9 edge case).
  * Exercises the general-path compound assignment with type coercion. */
+// EXPECTED:
+// 230
+#include <conez_api.h>
 
 int arr[4];
 
@@ -22,6 +25,7 @@ int setup() {
 
     int sum = arr[0] + arr[1] + arr[2] + arr[3];
     /* 15 + 21 + 16 + 178 = 230 */
+    print_i32(sum);
     return sum;
 }
 

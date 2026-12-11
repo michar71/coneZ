@@ -1,6 +1,6 @@
 /* Test: printf with long long args (fix #5) */
 // EXPECTED:
-// value=%lld
+// value=123456
 #include <conez_api.h>
 
 void setup(void) {

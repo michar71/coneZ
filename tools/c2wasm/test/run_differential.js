@@ -15,9 +15,13 @@
 //                    c2wasm use different memory layouts, so a mismatch
 //                    here is expected, not a bug — flagged, not failed
 //   clang-skip    → clang couldn't compile it (c2wasm-only leniency or a
-//                    test that needs the full harness); inconclusive
+//                    test that needs the full harness), or clang's module
+//                    could not run under the harness; inconclusive, and the
+//                    reason is shown
+//   EMPTY         → neither printed anything: nothing was compared (a
+//                    failure -- every test must print what it computes)
 //
-// Exit non-zero only on DIFFER (real disagreements).
+// Exit non-zero on DIFFER, EMPTY, or a c2wasm module that cannot run.
 
 const fs = require('fs');
 const path = require('path');
@@ -27,7 +31,7 @@ const { runWasmBytes } = require('./run_runtime.js');
 const testDir = __dirname;
 const c2wasm = path.resolve(testDir, '..', 'c2wasm');
 const apiDir = path.resolve(testDir, '..', '..', 'wasm');   // conez_api.h lives here
-const tmp = fs.mkdtempSync('/tmp/c2wasm_diff_');
+const tmp = fs.mkdtempSync(path.join(require('os').tmpdir(), 'c2wasm_diff_'));
 process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
 
 const G = '\x1b[0;32m', R = '\x1b[0;31m', Y = '\x1b[0;33m', B = '\x1b[0;34m', N = '\x1b[0m';
@@ -43,19 +47,14 @@ const CLANG_LD = [
 // compile environment — clang and c2wasm necessarily differ here, so a
 // mismatch is not a bug. Kept explicit and narrow.
 const ADDR_SENSITIVE = new Set([
-    'predefined_macros',         // __DATE__/__TIME__/__LINE__
-    'global_scalar_address', 'global_scalar_address_wide',
-    'test_address_of_local', 'struct_addrof',
-    'malloc_free',               // returns allocator addresses
-    'test_ptr_arith', 'test_ptr_incr_scale',
-    'global_pointer_alias_compound',
+    'predefined_macros',         // __STDC_VERSION__: C99 in c2wasm, C17 in clang
     // Undefined behaviour where c2wasm has a *deliberate* defined
     // extension (fall off a non-void fn ⇒ return 0) and clang does
     // not — divergence is expected, not a c2wasm bug.
     'implicit_return',
 ]);
 
-let agree = 0, differ = 0, addr = 0, clangSkip = 0, c2Skip = 0;
+let agree = 0, differ = 0, addr = 0, clangSkip = 0, c2Skip = 0, empty = 0;
 const differs = [];
 
 const files = fs.readdirSync(testDir).filter(f => f.endsWith('.c')).sort();
@@ -83,16 +82,21 @@ for (const file of files) {
 
     const ra = runWasmBytes(fs.readFileSync(aw));
     const rb = runWasmBytes(fs.readFileSync(bw));
-    if (ra.error || rb.error) {
-        // A run error under one but not the other is itself a signal, but
-        // commonly clang's -O2 + different layout trips the stub harness;
-        // treat as inconclusive unless c2wasm alone errors.
-        if (ra.error && !rb.error) { console.log(`  ${R}c2wasm-runerr${N} ${name}: ${ra.error}`); differ++; differs.push(name); }
-        else { console.log(`  ${Y}run-skip   ${N}  ${name}`); clangSkip++; }
+    if (ra.error) {             // c2wasm's module must run
+        console.log(`  ${R}c2wasm-runerr${N} ${name}: ${ra.error}`);
+        differ++; differs.push(name);
+        continue;
+    }
+    if (rb.error) {
+        console.log(`  ${Y}run-skip   ${N}  ${name}: clang's module: ${rb.error}`);
+        clangSkip++;
         continue;
     }
 
-    if (ra.output === rb.output) {
+    if (ra.output === '' && rb.output === '') {
+        console.log(`  ${R}EMPTY${N}      ${name} (prints nothing: nothing compared)`);
+        empty++; differs.push(name);
+    } else if (ra.output === rb.output) {
         console.log(`  ${G}AGREE${N}      ${name}`);
         agree++;
     } else if (ADDR_SENSITIVE.has(name)) {
@@ -108,7 +112,7 @@ for (const file of files) {
 
 console.log(
     `\n=== Differential: ${agree} agree, ${differ} differ, ` +
-    `${addr} addr-skip, ${clangSkip} clang-skip, ${c2Skip} c2wasm-fail ===`);
+    `${addr} addr-skip, ${clangSkip} clang-skip, ${c2Skip} c2wasm-fail, ${empty} empty ===`);
 if (differs.length)
     console.log('DIFFERENCES (real c2wasm suspects): ' + differs.join(', '));
-process.exit(differ === 0 ? 0 : 1);
+process.exit(differ === 0 && empty === 0 && c2Skip === 0 ? 0 : 1);

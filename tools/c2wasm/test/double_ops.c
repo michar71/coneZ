@@ -1,4 +1,9 @@
 /* Test: double (f64) type support — arithmetic, comparisons, globals, casts */
+// EXPECTED:
+// 13 7 30 3.333333333
+// 15 3 31.40000105
+// 1 0 1 1 1
+// 3.75 10 10 10 -1
 #include <conez_api.h>
 
 double global_d = 3.14f;
@@ -54,10 +59,8 @@ void setup(void) {
     float f = (float)x;
     double d = (double)i;
 
-    /* Use values to prevent dead-code elimination */
-    (void)sum; (void)diff; (void)prod; (void)quot;
-    (void)mixed; (void)r; (void)m; (void)cmp;
-    (void)eq; (void)ne; (void)le; (void)ge;
-    (void)acc; (void)i; (void)f; (void)d;
-    (void)offset;
+    printf("%g %g %g %.10g\n", sum, diff, prod, quot);
+    printf("%g %g %.10g\n", mixed, r, m);
+    printf("%d %d %d %d %d\n", cmp, eq, ne, le, ge);
+    printf("%g %d %g %g %g\n", acc, i, (double)f, d, offset);
 }

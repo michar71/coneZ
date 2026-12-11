@@ -8,3 +8,4 @@ void setup(void) {
 void loop(void) {
     delay_ms(100);
 }
+// ERROR: 5: undefined variable 'undefined_var'

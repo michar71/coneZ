@@ -572,8 +572,8 @@ function runFileOnHost(fullpath, name) {
     out = out.slice(head[0].length);
     if (!out.endsWith('wasm: DONE\n')) return { error: 'host: no "wasm: DONE" line' };
     out = out.slice(0, -'wasm: DONE\n'.length);
-    // "wasm: setup() error: [trap] ... (BASIC line N)" -> "TRAP: ..." on a line of its own
-    out = out.replace(/(^|\n|[^\n])wasm: \S+ error: (.*?)(?: \(BASIC line \d+\))?\n$/,
+    // "wasm: setup() error: [trap] ... (line N)" -> "TRAP: ..." on a line of its own
+    out = out.replace(/(^|\n|[^\n])wasm: \S+ error: (.*?)(?: \(line \d+\))?\n$/,
         (m, pre, msg) => (pre === '' || pre === '\n' ? pre : pre + '\n') + 'TRAP: ' + (TRAP_TEXT[msg] || msg) + '\n');
     return { ok: true, output: out.trim() };
 }

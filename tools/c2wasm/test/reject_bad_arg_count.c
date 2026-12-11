@@ -13,3 +13,4 @@ void setup(void) {
 void loop(void) {
     delay_ms(100);
 }
+// ERROR: 9: function 'add' expects 2 args, got 3

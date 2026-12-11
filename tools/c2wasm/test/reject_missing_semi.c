@@ -9,3 +9,4 @@ void setup(void) {
 void loop(void) {
     delay_ms(100);
 }
+// ERROR: 6: expected ';', got identifier

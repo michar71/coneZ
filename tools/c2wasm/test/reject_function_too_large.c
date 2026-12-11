@@ -17,3 +17,4 @@ void setup(void) {
     int v120 = 120, v121 = 121, v122 = 122, v123 = 123, v124 = 124, v125 = 125, v126 = 126, v127 = 127, v128 = 128, v129 = 129;
     print_i32(v0 + v129);
 }
+// ERROR: function 'setup' is too large for the device: it needs 132 entries of the WASM runtime's stack (limit 128). Use fewer variables in it, or split it up

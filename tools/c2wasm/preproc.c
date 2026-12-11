@@ -888,6 +888,7 @@ static CW_NOINLINE void pp_define(void) {
 
 int preproc_line(void) {
     char directive[16];
+    int dline = line_num;   /* where the directive starts (it may continue on more lines) */
     PADV();     /* the '#' */
     read_pp_word(directive, sizeof(directive));
 
@@ -996,8 +997,11 @@ int preproc_line(void) {
         if (cond_open("endif")) ifdef_depth--;
     } else if (strcmp(directive, "error") == 0 || strcmp(directive, "warning") == 0) {
         char *msg = read_pp_value();    /* held */
+        int eline = line_num;
+        line_num = dline;       /* as C compilers report it: the directive's first line */
         if (directive[0] == 'e') error_fmt("#error %.200s", msg);
         else warn_fmt("#warning %.200s", msg);
+        line_num = eline;
         cw_unhold(msg);
         cw_free(msg);
     } else if (strcmp(directive, "pragma") == 0) {

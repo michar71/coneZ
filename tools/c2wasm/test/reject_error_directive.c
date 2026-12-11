@@ -6,3 +6,4 @@
 void setup(void) {
     print_i32(0);
 }
+// ERROR: 4: #error this should fail

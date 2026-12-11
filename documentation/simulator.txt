@@ -34,13 +34,16 @@ On systems where Qt6 is in CMake's default search path, CMAKE_PREFIX_PATH can
 be omitted. The build produces conez-simulator, and conez-wasm-run: the same
 WASM runtime and host imports without the GUI.
 
-  ./conez-wasm-run <sandbox-dir> /prog.wasm
+  ./conez-wasm-run [--loops N] <sandbox-dir> /prog.wasm
 
 runs <sandbox-dir>/prog.wasm with <sandbox-dir> as the script's filesystem
-and prints its output between "wasm: running ..." and "wasm: DONE". It
-exists so the compilers' runtime tests can run on the simulator's real host
-code (`make test-sim` in tools/bas2wasm); the mock sensors keep their
-defaults.
+and prints its output between "wasm: running ..." and "wasm: DONE". A
+script with loop() runs until it sets param 0 to 1, as on the firmware (the
+window's runtime stops it the same way); `--loops N` stops it after N calls
+of loop(), and then the last line is "wasm: stopped". It exists so the
+compilers' runtime tests can run on the simulator's real host code (`make
+test-sim` in tools/bas2wasm and tools/c2wasm, which use --loops 1); the
+mock sensors keep their defaults.
 
 
 Running
@@ -161,7 +164,7 @@ Groups: GPS, Origin, IMU, Environment, Power, Sun, Cue.
 
 Console: Dark-themed terminal with monospace font. Shows compiler output,
 WASM print output (print_i32, printf, FORMAT, etc.), and runtime messages
-(start, stop, errors with BASIC line numbers).
+(start, stop, errors with the source line of the BASIC or C program).
 
 Console Commands:
 

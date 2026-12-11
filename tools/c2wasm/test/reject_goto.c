@@ -5,3 +5,4 @@ again:
     i++;
     if (i < 3) goto again;
     print_i32(i); }
+// ERROR: 4: labels and goto are not supported ('again:')

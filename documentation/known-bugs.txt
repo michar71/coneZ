@@ -2214,10 +2214,156 @@ c2wasm CODE REVIEW (2026-12-10) -- 132 findings: 7 critical, 47 high, 54
     LittleFS and the stack use of the compiler on the shell task are
     checked on the desktop only.
 
+#202 FIXED -- c2wasm compiler, the low findings (review R110, R112, R114,
+    R116, R124, R129, R132).
+    - A compile stops after 20 errors: "too many errors (20), stopping"
+      (R110). A binary file used to give one message per byte. The rest
+      of R110 -- the recursion, white space and raw bytes reported as
+      unexpected characters -- went with the lexer of #196.
+    - #error and #warning continued with a backslash are reported at the
+      line they start on, not the last one (R112). The other half, errors
+      in a macro used in #if reported at line 1, went with #196.
+    - setup() and loop() with parameters are an error: the firmware and
+      the simulator call them with no arguments, so a parameter held
+      whatever the host's stack held, a different value on each run
+      (R114). A value they return is still allowed and ignored.
+    - The code buffer's growth checks for overflow before it doubles; at
+      1 GB the old check came too late and the loop never ended (R116).
+      bas2wasm's buffer had the same code and the same fix.
+    - Standalone command line (R124, R132): a compile that fails leaves no
+      module -- an older module of that name is removed before compiling,
+      and one that could not be written completely is removed; the output
+      may not be the input file (`c2wasm x.c -o x.c` replaced the source);
+      one input file (the others were ignored); "-o needs a file name";
+      --help / -h; the default output name is built for any length (it was
+      cut at 255 characters, without .wasm); a write error (a full disk)
+      is reported -- fwrite and fclose were not checked and the compiler
+      said "Wrote N bytes".
+    - Every external name of the embedded compiler has the cw_ prefix
+      (R129). 67 did not, among them `accept`: the simulator exported the
+      lexer's accept(), and libcrypto, libgio and libdbus, which the
+      simulator loads, import accept from libc -- under ELF interposition
+      they would have called the lexer. c2wasm_platform.h maps the names;
+      `make test-emb` fails if the embedded object exports a name without
+      the prefix. Checked in the rebuilt simulator: no compiler name in its
+      dynamic symbol table, and the libraries bind accept to libc.
+      (bas2wasm's embedded build still exports some 20 unprefixed names,
+      none of them a libc name; not changed.)
+    - #include names longer than 127 characters (R132's other half) and
+      include depth (R131) were fixed by #187/#196.
+
+#203 FIXED -- around the compiler: the trap message, the device's compile
+    command, the simulator's compile (review R118, R121).
+    - A trap names the source line as "(line N)"; it said "(BASIC line N)"
+      for C programs too (R118). Firmware and simulator.
+    - The shell's `compile` command checks its file I/O (R121): a source
+      path that does not fit (63 characters) is refused instead of cut; a
+      short read is an error instead of compiling uninitialised memory; a
+      module that cannot be written completely or closed (a full LittleFS)
+      is removed and reported ("Write error on ... is the file system
+      full?"), and `compile x.c run` then does not start it. The output
+      name buffer is large enough for any accepted source path.
+    - The simulator's compile worker checks QFile::write() and close() the
+      same way, for C and BASIC, and removes a partial module.
+
+#204 FIXED -- c2wasm tests: what the runtime suite checks (review R125,
+    R126, R127).
+    - test/run_runtime.js reproduces the firmware's imports instead of
+      stubbing them (R125). Its printf ignored the arguments and printed
+      the format string, print_str added a newline, lerp / larp / larpf
+      used the wrong formulas, print_f32/f64 printed six decimals where
+      the firmware uses %g -- and nine EXPECTED blocks recorded that. Now:
+      the printf / snprintf / sscanf formatter of wasm_format.cpp
+      (floating point from the exact binary value, ties to even, glibc's
+      rules), print_*, the two-tier allocator, the file and directory
+      imports on a fresh directory per test, math, curves, params,
+      random_int; the hardware imports return fwhost's stub values. Over
+      230,000 generated printf cases, the JavaScript formatter and the C
+      library give the same text.
+    - Every positive test is run and must have an EXPECTED block (R126).
+      27 tests printed nothing (they returned a value from setup() that
+      nobody read, or computed into variables) and 3 could not be
+      instantiated for lack of stubs; all now print what they compute. A
+      run is what the device does: setup(), then loop() once; a trap is
+      part of the output ("TRAP: ..."), so a trap can be tested.
+    - `make test-host` and `make test-sim` (new) run the same tests on
+      tools/fwhost (the firmware's own wasm3 and imports, both memory
+      layouts) and on the simulator's conez-wasm-run. Both accept
+      `--loops N` (new: stop after N calls of loop()). The EXPECTED blocks
+      are fwhost's output, and node, fwhost and the simulator agree; a
+      test that depends on the host (mock sensors, real clock) says so in
+      a `// HOSTS:` line -- two do.
+    - `make diff` fails when neither module prints anything, or when
+      c2wasm's module cannot run; clang modules that cannot run are listed
+      with the reason. The address-sensitive list is down to two tests.
+    - Each reject test names its message and line in `// ERROR:` lines at
+      its end, and `make test` checks them; a crash or a sanitizer report
+      in a reject test fails it (R127). reject_include_line's comment
+      named the wrong line (corrected; line 9 is checked), both errors of
+      reject_double_fmod are checked, and reject_type's ERROR line says
+      what it tests (an undefined function; its name is unchanged).
+      `make test` also checks the command line of #202.
+    - make verify and test/make_baseline.sh cover tools/wasm/examples
+      (their glob named a directory that does not exist), and skip
+      predefined_macros, whose module changes with every build. The build
+      number the binary prints is the one in buildnum.txt again (the
+      file advanced on every make, the binary kept the number of its last
+      main.o); every build still takes the next number, as the firmware's.
+
+#205 FIXED -- c2wasm, low findings closed by the earlier rounds (review
+    R109, R111, R113, R115, R117, R119, R120, R122, R123, R128, R130,
+    R131). Each was checked again on the final compiler, both builds:
+    - R109: a 75-digit constant is one token (pi to 75 places prints
+      3.14159); an integer literal too large for any type is one error.
+    - R111: 32 levels of #if and an #else inside a skipped region: the
+      region stays skipped (prints 1, 2).
+    - R113: float % and %= are errors for array elements, dereferences and
+      fields too, as for variables.
+    - R115: 16 functions with a prototype, on the device's table of 16:
+      compiles in both builds (prints 100, 15).
+    - R117, R128: the documentation matches the compiler. The last
+      passage, "all functions declared in conez_api.h are available", is
+      corrected now: the header's 29 C helpers (strlen, memcpy, snprintf,
+      atoi, clamp, ...) and function-like macros (abs, print_u8, ...) do
+      not exist in c2wasm.
+    - R119: the warnings go through the embedder's callbacks.
+    - R120: the simulator builds its QByteArrays before setjmp().
+    - R122: a macro defined after its use in a case label is "undefined",
+      and the compile fails.
+    - R123: #include of a directory: "cannot read header file".
+    - R130: #define / #undef of one name 400 times compiles.
+    - R131: a ninth #include level is an error.
+
+#206 CHANGED -- c2wasm: what is different after #202-#205.
+    - `void setup(int x)` / `void loop(float f)`: an error (#202).
+    - More than 20 errors end the compile.
+    - Standalone c2wasm: a failed compile deletes the output file named
+      (-o or the default) if one exists -- a script that compiles into an
+      existing module and ignores the exit status no longer finds the old
+      module there. `-o` naming the input is an error.
+    - Trap messages say "(line N)", for BASIC too; anything that matched
+      "(BASIC line" must match "(line" (tools/bas2wasm/test/run_runtime.js
+      does).
+    - The simulator (window and conez-wasm-run) stops a script when it
+      sets param 0 to 1, as the firmware does; it used to keep calling
+      loop().
+    - New tests: reject_setup_params, reject_loop_params,
+      reject_too_many_errors, reject_error_continued.
+    Verified on the final sources: `make test` 251 passed (with the
+    command-line checks), `make test-runtime` 148 passed, `make test-host`
+    148 passed on fwhost-dram and fwhost-psram, `make test-sim` 146 passed
+    (2 node/fwhost only), `make diff` 144 agree / 0 differ, `make verify`
+    clean, `make test-emb` 273 passed; ASan and UBSan clean on 688 tests,
+    examples and reproductions in both configurations; no leak or open
+    file in the fail-each-allocation harness (349 programs); bas2wasm
+    `make test` 172, test-runtime 107, test-host 108, test-sim 102 passed;
+    tools/fwhost `make test` passed on its three hosts; both firmware
+    targets and the simulator built. Nothing was run on a cone: the
+    device's `compile` command with a full file system is not tested.
+
 STILL OPEN / by design:
-    - c2wasm: the low findings of the December 2026 review (R109-R132),
-      and the defects noticed while fixing the others ("Seen while
-      checking, not in this list and not fixed" in
+    - c2wasm: the defects noticed while fixing the review's findings
+      ("Seen while checking, not in this list and not fixed" in
       documentation/c2wasm-review.txt: unary * on an integer, a float
       subscript, a string literal as an int initializer, an integer
       stored to a pointer field or element without a cast). Writes

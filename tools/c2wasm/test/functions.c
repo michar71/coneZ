@@ -1,7 +1,6 @@
 /* Test: user functions, forward declarations, recursion, return types */
 // EXPECTED:
 // hello
-//
 // 25
 // 9
 // 3

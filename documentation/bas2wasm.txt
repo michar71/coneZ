@@ -1355,7 +1355,7 @@ Limitations
     ("unreachable") rather than continuing with a null array.
 
 Run-time checks (a failed check stops the script with a trap; the device
-reports "unreachable executed (BASIC line N)"):
+reports "unreachable executed (line N)", N being the BASIC line):
   - Array access: every index must be within its dimension's bounds
     (option_base .. upper bound), and the array must currently be DIMmed
     (not ERASEd). With the default OPTION BASE 1, index 0 is out of range.

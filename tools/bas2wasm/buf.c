@@ -2,6 +2,7 @@
  * buf.c — byte buffer operations
  */
 #include "bas2wasm.h"
+#include <limits.h>
 
 void buf_init(Buf *b) { b->data = NULL; b->len = b->cap = 0; }
 
@@ -10,9 +11,15 @@ void buf_init(Buf *b) { b->data = NULL; b->len = b->cap = 0; }
  * realloc result used to be stored unchecked -- the old buffer leaked, cap was
  * raised anyway, and the next byte went through a null pointer.) */
 int buf_grow(Buf *b, int need) {
-    if (b->len + need <= b->cap) return 1;
-    int nc = b->cap ? b->cap * 2 : 256;
-    while (nc < b->len + need) nc *= 2;
+    if (need <= b->cap - b->len) return 1;
+    /* Sizes are ints: check before anything is added or doubled. */
+    int nc = b->cap ? b->cap : 256;
+    if (need < 0 || need > INT_MAX - b->len) nc = -1;
+    while (nc >= 0 && nc < b->len + need) nc = (nc > INT_MAX / 2) ? -1 : nc * 2;
+    if (nc < 0) {
+        if (!had_error) { bw_error("bas2wasm: buffer too large\n"); had_error = 1; }
+        return 0;
+    }
     uint8_t *nd = (uint8_t *)bw_realloc(b->data, nc);
     if (!nd) {
         if (!had_error) { bw_error("bas2wasm: out of memory\n"); had_error = 1; }

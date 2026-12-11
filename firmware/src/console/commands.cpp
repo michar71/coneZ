@@ -3751,6 +3751,12 @@ int cmd_compile(int argc, char **argv)
     }
 
     char path[64];
+    if (strlen(argv[1]) + (argv[1][0] != '/') >= sizeof(path)) {
+        // normalize_path() would cut it: a different file, or no extension
+        printfnl(SOURCE_COMMANDS, "Path too long (at most %d characters): %s\n",
+                 (int)sizeof(path) - 1, argv[1]);
+        return 1;
+    }
     normalize_path(path, sizeof(path), argv[1]);
 
     // Check extension
@@ -3775,16 +3781,29 @@ int cmd_compile(int argc, char **argv)
         printfnl(SOURCE_COMMANDS, "Cannot open %s\n", path);
         return 1;
     }
-    int slen = fsize(f);
+    long fsz = fsize(f);
+    if (fsz < 0 || fsz > 1024 * 1024) {
+        fclose(f);
+        printfnl(SOURCE_COMMANDS, "Cannot read %s\n", path);
+        return 1;
+    }
+    int slen = (int)fsz;
     char *src = (char *)malloc(slen + 1);
     if (!src) {
         fclose(f);
         printfnl(SOURCE_COMMANDS, "Out of memory\n");
         return 1;
     }
-    fread(src, 1, slen, f);
-    src[slen] = 0;
+    // A short read would leave the rest of the buffer to be compiled as
+    // program text.
+    size_t got = fread(src, 1, slen, f);
     fclose(f);
+    if (got != (size_t)slen) {
+        free(src);
+        printfnl(SOURCE_COMMANDS, "Read error on %s\n", path);
+        return 1;
+    }
+    src[slen] = 0;
 
     // Compile
     // Use bw_ or cw_ prefixed Buf type depending on compiler
@@ -3853,8 +3872,9 @@ int cmd_compile(int argc, char **argv)
     }
 #endif
 
-    // Write .wasm output
-    char out_path[64];
+    // Write .wasm output. The name is the source's with .bas/.c replaced, so
+    // it can be up to 3 characters longer than the source's.
+    char out_path[sizeof(path) + 8];
     snprintf(out_path, sizeof(out_path), "%.*s.wasm", (int)(dot - path), path);
 
     char out_fp[256];
@@ -3865,10 +3885,16 @@ int cmd_compile(int argc, char **argv)
         free(wasm_data);
         return 1;
     }
-    fwrite(wasm_data, 1, wasm_len, out);
-    fclose(out);
-    printfnl(SOURCE_COMMANDS, "Wrote %d bytes to %s\n", wasm_len, out_path);
+    bool wrote = fwrite(wasm_data, 1, wasm_len, out) == (size_t)wasm_len;
+    if (fclose(out) != 0) wrote = false;
     free(wasm_data);
+    if (!wrote) {
+        // A full file system: do not leave (or run) a truncated module.
+        unlink(out_fp);
+        printfnl(SOURCE_COMMANDS, "Write error on %s (is the file system full?)\n", out_path);
+        return 1;
+    }
+    printfnl(SOURCE_COMMANDS, "Wrote %d bytes to %s\n", wasm_len, out_path);
 
     // Optionally auto-run
     if (argc >= 3 && strcmp(argv[2], "run") == 0) {

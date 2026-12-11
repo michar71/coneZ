@@ -43,6 +43,7 @@ double tok_dval;
 int tok_slen;
 
 int had_error;
+static int n_errors;        /* error messages so far in this compile */
 
 int has_setup;
 int has_loop;
@@ -68,6 +69,9 @@ void error_fmt(const char *fmt, ...) {
     cw_vreport(1, src_file ? src_file : "<input>", line_num, fmt, ap);
     va_end(ap);
     had_error = 1;
+    if (++n_errors >= CW_MAX_ERRORS)
+        cw_fatal("%s:%d: error: too many errors (%d), stopping\n",
+                 src_file ? src_file : "<input>", line_num, CW_MAX_ERRORS);
 }
 
 void error_at(const char *msg) {
@@ -318,6 +322,7 @@ static void compiler_state_init(void) {
     memset(data_buf, 0, CW_DATA_BASE);
     data_len = CW_DATA_BASE;
     had_error = 0;
+    n_errors = 0;
     has_setup = 0;
     has_loop = 0;
     type_had_const = 0;
@@ -468,6 +473,7 @@ void c2wasm_reset(void) {
     block_depth = 0;
     data_len = 0;
     had_error = 0;
+    n_errors = 0;
     has_setup = 0;
     has_loop = 0;
     type_had_const = 0;
@@ -500,6 +506,10 @@ const char *c2wasm_version_string(void) {
 
 #ifndef C2WASM_EMBEDDED
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 /* Read the whole source. The size is not asked for first: the input may
  * be a pipe or /dev/stdin, which has none. */
 #define CW_MAX_SOURCE (64 * 1024 * 1024)
@@ -531,6 +541,38 @@ static char *read_file(const char *path, int *out_len) {
     return buf;
 }
 
+static void usage(FILE *to) {
+    fprintf(to,
+            "Usage: c2wasm <input.c> [-o output.wasm]\n"
+            "       c2wasm --version\n"
+            "Compiles one C source file to a WebAssembly module for ConeZ.\n"
+            "Without -o the module is written next to the source, with .c\n"
+            "replaced by .wasm. A failed compile leaves no module behind.\n");
+}
+
+/* Do the two names refer to the same file? */
+static int same_file(const char *a, const char *b) {
+    if (strcmp(a, b) == 0) return 1;
+#ifndef _WIN32
+    struct stat sa, sb;
+    if (stat(a, &sa) == 0 && stat(b, &sb) == 0)
+        return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+#endif
+    return 0;
+}
+
+/* Remove an earlier module of that name, so that after a failed compile
+ * there is none (a stale one would look like the result). Only an
+ * ordinary file: never a device such as /dev/null, and never a link. */
+static void remove_old_output(const char *path) {
+#ifndef _WIN32
+    struct stat st;
+    if (lstat(path, &st) == 0 && S_ISREG(st.st_mode)) remove(path);
+#else
+    remove(path);
+#endif
+}
+
 int main(int argc, char **argv) {
     const char *infile = NULL;
     const char *outfile = NULL;
@@ -541,34 +583,51 @@ int main(int argc, char **argv) {
                    C2WASM_VERSION_MAJOR, C2WASM_VERSION_MINOR, BUILD_NUMBER,
                    CONEZ_API_VERSION, IMP_COUNT);
             return 0;
-        } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            usage(stdout);
+            return 0;
+        } else if (strcmp(argv[i], "-o") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "c2wasm: -o needs a file name\n"); return 1; }
+            if (outfile) { fprintf(stderr, "c2wasm: -o given twice\n"); return 1; }
             outfile = argv[++i];
         } else if (argv[i][0] != '-') {
+            if (infile) {
+                fprintf(stderr, "c2wasm: one input file at a time ('%s' and '%s')\n", infile, argv[i]);
+                return 1;
+            }
             infile = argv[i];
         } else {
-            fprintf(stderr, "c2wasm: unknown option '%s'\n", argv[i]);
+            fprintf(stderr, "c2wasm: unknown option '%s' (try --help)\n", argv[i]);
             return 1;
         }
     }
 
     if (!infile) {
-        fprintf(stderr, "Usage: c2wasm <input.c> [-o output.wasm]\n");
+        usage(stderr);
         return 1;
     }
 
-    /* Default output: replace .c with .wasm */
-    char default_out[256];
+    /* Default output: the input's name with .c replaced by .wasm (or
+     * .wasm added), however long the path is. */
+    char *default_out = NULL;
     if (!outfile) {
-        int len = strlen(infile);
-        if (len > 2 && strcmp(infile + len - 2, ".c") == 0)
-            snprintf(default_out, sizeof(default_out), "%.*s.wasm", len - 2, infile);
-        else
-            snprintf(default_out, sizeof(default_out), "%s.wasm", infile);
+        size_t len = strlen(infile);
+        if (len > 2 && strcmp(infile + len - 2, ".c") == 0) len -= 2;
+        default_out = malloc(len + 6);
+        if (!default_out) { fprintf(stderr, "c2wasm: out of memory\n"); return 1; }
+        memcpy(default_out, infile, len);
+        memcpy(default_out + len, ".wasm", 6);
         outfile = default_out;
     }
+    if (same_file(infile, outfile)) {
+        fprintf(stderr, "c2wasm: the output file '%s' is the input file\n", outfile);
+        free(default_out);
+        return 1;
+    }
+    remove_old_output(outfile);
 
     char *file_name = strdup(infile);
-    if (!file_name) { fprintf(stderr, "c2wasm: out of memory\n"); return 1; }
+    if (!file_name) { fprintf(stderr, "c2wasm: out of memory\n"); free(default_out); return 1; }
     src_file = file_name;
     main_source = read_file(infile, &src_len);
     source = main_source;
@@ -594,14 +653,15 @@ int main(int argc, char **argv) {
 
     assemble(outfile);
     if (had_error) {
+        remove_old_output(outfile);     /* a partly written module */
         fprintf(stderr, "c2wasm: compilation failed\n");
-        remove(outfile);
         ret = 1;
     }
 
 cleanup:
     c2wasm_reset();
     free(file_name);
+    free(default_out);
     return ret;
 }
 

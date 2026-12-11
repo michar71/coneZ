@@ -9,3 +9,4 @@ void setup(void) {
     struct pt b;
     b = a;
 }
+// ERROR: 10: struct assignment not supported (use field-by-field copy)

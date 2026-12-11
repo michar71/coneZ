@@ -12,3 +12,4 @@ void setup(void) {
     a.x = 1; a.y = 2;
     foo(a);
 }
+// ERROR: 6: struct parameters must be passed by pointer
