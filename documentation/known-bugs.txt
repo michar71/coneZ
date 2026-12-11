@@ -2305,7 +2305,8 @@ c2wasm CODE REVIEW (2026-12-10) -- 132 findings: 7 critical, 47 high, 54
       `make test` also checks the command line of #202.
     - make verify and test/make_baseline.sh cover tools/wasm/examples
       (their glob named a directory that does not exist), and skip
-      predefined_macros, whose module changes with every build. The build
+      predefined_macros, whose module changes with every build (its old
+      baseline, which nothing compared, is deleted). The build
       number the binary prints is the one in buildnum.txt again (the
       file advanced on every make, the binary kept the number of its last
       main.o); every build still takes the next number, as the firmware's.

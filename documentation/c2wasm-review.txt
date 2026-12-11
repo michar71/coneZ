@@ -193,7 +193,6 @@ Seen while checking, not fixed:
     differ in the last bit print the same with %g but are not compared
   - glibc prints %#g of a value that rounds up to the next power of ten
     as "1.e+06"; the harness copies that, and the device's newlib may not
-  - test/baseline/predefined_macros.wasm is no longer compared by anything
 
 
 Index
