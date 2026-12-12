@@ -4,11 +4,7 @@
  */
 #ifdef C2WASM_EMBEDDED
 
-#include "c2wasm.h"
-#include <stdarg.h>
-#include <string.h>
-#include <stdio.h>
-#include <stdlib.h>
+#include "c2wasm.h"   /* the system headers too: none may come after it */
 
 /* --- Callback state --- */
 cw_diag_fn cw_on_error = NULL;

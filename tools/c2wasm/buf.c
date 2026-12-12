@@ -2,7 +2,6 @@
  * buf.c — byte buffer operations (adapted from bas2wasm)
  */
 #include "c2wasm.h"
-#include <limits.h>
 
 void buf_init(Buf *b) { b->data = NULL; b->len = b->cap = 0; }
 

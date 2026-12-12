@@ -21,7 +21,12 @@
 #include <math.h>
 #include <stdarg.h>
 #include <time.h>
+#include <locale.h>
 
+/* System headers go above this line: in the embedded build the platform
+ * header defines plain words (source, tok, expr, accept, ...) as prefixed
+ * names, and the firmware and the simulator compile every file of the
+ * compiler as one, so a header any file reads later would see them. */
 #include "c2wasm_platform.h"
 
 /* ================================================================

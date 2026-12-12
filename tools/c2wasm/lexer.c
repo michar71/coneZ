@@ -2,7 +2,6 @@
  * lexer.c — C tokenizer for c2wasm
  */
 #include "c2wasm.h"
-#include <locale.h>
 
 /* Token text lives in two buffers used alternately, so the text of the
  * previous token (cw_prev_sval) is still there after one next_token():

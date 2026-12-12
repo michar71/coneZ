@@ -1345,15 +1345,25 @@ Single-TU embedding:
 
 Symbol prefixing:
 
-  In embedded mode, shared global names (source, had_error, func_bufs,
-  expr, assemble_to_buf, fold_a/fold_b/fold_p, etc.) are macro-prefixed
-  to cw_source, cw_had_error, etc. via the #define block in
-  c2wasm_platform.h. This avoids link-time collisions when both
-  c2wasm and bas2wasm are linked into the same binary.
+  In embedded mode, every external name of the compiler (source,
+  had_error, func_bufs, expr, accept, assemble_to_buf, fold_a/fold_b/
+  fold_p, etc.) is macro-prefixed to cw_source, cw_had_error, ... via
+  the #define block in c2wasm_platform.h. The firmware and the
+  simulator link the compiler into one program with bas2wasm, lwIP or
+  Qt and its libraries, and an unprefixed name can collide with one of
+  theirs or take the place of someone else's function (`accept` did:
+  known-bugs #202). `make test-emb` fails if nm shows an external name
+  without the cw_ or c2wasm_ prefix.
 
-  IMPORTANT: any NEW non-static global added to c2wasm whose name also
-  exists in bas2wasm MUST be added to that #define block (and the
-  matching one in bas2wasm_platform.h). Standalone CLIs and the
+  System headers go into c2wasm.h above the platform header, and no
+  source file includes one after c2wasm.h (main.c's <sys/stat.h> is in
+  the standalone-only part). The wrappers compile every file as one, so
+  a header read later would see the macros, which are plain words.
+
+  IMPORTANT: any NEW non-static global or function shared between
+  c2wasm's files MUST be added to that #define block (`make test-emb`
+  catches a missing one). A name that also exists in bas2wasm also
+  needs the matching entry in bas2wasm_platform.h. Standalone CLIs and the
   firmware tolerate a missing prefix (xtensa toolchain merges
   duplicate tentative definitions), but the Qt simulator links both
   embed libs into one binary under a strict -fno-common host linker

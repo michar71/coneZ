@@ -2380,6 +2380,24 @@ c2wasm CODE REVIEW (2026-12-10) -- 132 findings: 7 critical, 47 high, 54
     simulator's symbol table has the bw_ names and none of the plain
     ones. Not run on a cone.
 
+#208 FIXED -- c2wasm's embedded build read <locale.h> after its prefix
+    macros. lexer.c included it below c2wasm.h, and the firmware and the
+    simulator compile every c2wasm file as one, so the macros (plain
+    words: source, tok, expr, accept, ...) applied inside the header. No
+    name in it matched one of them, so nothing went wrong; a later macro
+    that did would have renamed a libc declaration. Including it first
+    in lexer.c would not have helped (buf.c and imports.c come first in
+    the single file). <locale.h> moved into c2wasm.h above the platform
+    header; buf.c's <limits.h> (which GCC's limits.h read again after
+    the macros) and c2wasm_platform.c's four repeats of c2wasm.h's
+    includes removed. Checked with the preprocessor: in the embedded
+    build, with and without the PSRAM option, no system header is
+    entered after c2wasm_platform.h. The firmware wrapper's
+    m3_config.h, read after the compiler, reads none on the device
+    (wasm3 takes its GCC paths). c2wasm make test 251, test-runtime
+    148, test-emb 273 passed; make verify byte-identical; both
+    firmware targets and the simulator built. Not run on a cone.
+
 STILL OPEN / by design:
     - c2wasm: the defects noticed while fixing the review's findings
       ("Seen while checking, not in this list and not fixed" in
