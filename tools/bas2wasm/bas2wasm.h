@@ -18,7 +18,11 @@
 #include <ctype.h>
 #include <stdint.h>
 #include <math.h>
+#include <limits.h>
+#include <stdarg.h>
 
+/* System headers go above this line: in the embedded build the platform
+ * header defines plain words (need, want, stmt, ...) as prefixed names. */
 #include "bas2wasm_platform.h"
 
 /* ================================================================

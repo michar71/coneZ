@@ -134,6 +134,41 @@ if [ -d "$EXAMPLES_DIR" ]; then
 fi
 
 echo ""
+echo "--- names the embedded build exports ---"
+# The firmware and the simulator link the compiler into one program with
+# c2wasm, lwIP or Qt and the libraries Qt loads: an external name without
+# the prefix can take the place of someone else's function (c2wasm's
+# unprefixed `accept` did, in the simulator). Built as the embed wrappers
+# build it, with and without the firmware's PSRAM option. See
+# bas2wasm_platform.h.
+if command -v nm >/dev/null 2>&1; then
+    printf '#include "bas2wasm_platform.c"\n#include "buf.c"\n#include "imports.c"\n#include "lexer.c"\n#include "expr.c"\n#include "stmt.c"\n#include "assemble.c"\n#include "main.c"\n' > "$TMPDIR/all.c"
+    strip_us=cat; [ "$(uname)" = Darwin ] && strip_us="sed s/^_//"
+    for opt in "" "-DBAS2WASM_USE_PSRAM"; do
+        what="embedded build${opt:+ with PSRAM}"
+        if ${CC:-cc} -c -O1 -w -DBAS2WASM_EMBEDDED $opt -I"$SCRIPT_DIR/.." \
+               -o "$TMPDIR/all.o" "$TMPDIR/all.c" >"$TMPDIR/cc.txt" 2>&1; then
+            un=$(nm -g --defined-only "$TMPDIR/all.o" | awk '{print $3}' | $strip_us | grep -v '^bw_\|^bas2wasm_' | tr '\n' ' ')
+            n=$(nm -g --defined-only "$TMPDIR/all.o" | wc -l | tr -d ' ')
+            if [ -z "$un" ]; then
+                echo -e "  ${GREEN}PASS${NC}  $what: all $n external names have the bw_ or bas2wasm_ prefix"
+                pass=$((pass + 1))
+            else
+                echo -e "  ${RED}FAIL${NC}  $what: external names without the bw_ prefix (add them to bas2wasm_platform.h)"
+                echo "        $un"
+                fail=$((fail + 1))
+            fi
+        else
+            echo -e "  ${RED}FAIL${NC}  $what: cannot build the embedded object"
+            head -5 "$TMPDIR/cc.txt" | sed 's/^/        /'
+            fail=$((fail + 1))
+        fi
+    done
+else
+    echo "  SKIP  nm not installed"
+fi
+
+echo ""
 echo "=== Results: $pass passed, $fail failed ==="
 
 [ $fail -eq 0 ] && exit 0 || exit 1

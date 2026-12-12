@@ -185,8 +185,9 @@ accept in its libraries (LD_DEBUG). The device's `compile` command with a
 full file system was not tested: nothing was run on a cone.
 
 Seen while checking, not fixed:
-  - bas2wasm's embedded build exports about 20 names without the bw_
-    prefix (stmt, vstack, line_buf, ...); none is a libc name today
+  - bas2wasm's embedded build exported 19 names without the bw_ prefix
+    (stmt, vstack, line_buf, ...); none was a libc name. Fixed since:
+    known-bugs #207
   - the runtime suite does not model stdio buffering (a file_stat of a
     file still open for writing may see a different size on the device)
     or the sign of a NaN; its math uses JavaScript's, so results that

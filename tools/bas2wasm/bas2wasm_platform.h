@@ -87,6 +87,31 @@ void     bw_psram_write(uint32_t addr, const void *src, size_t len);
 #define fold_b         bw_fold_b
 #define source_owned   bw_source_owned
 
+/* The rest of the names shared between the compiler's files. The firmware
+ * and the simulator link the compiler into one program with c2wasm, lwIP
+ * or Qt and its libraries, so every external name needs the prefix: an
+ * unprefixed one can take the place of someone else's function (c2wasm's
+ * `accept` did, in the simulator). test/run_tests.sh checks it with nm. */
+#define base_expr            bw_base_expr
+#define compile_builtin_expr bw_compile_builtin_expr
+#define line_buf             bw_line_buf
+#define lp                   bw_lp
+#define need                 bw_need
+#define next_line            bw_next_line
+#define read_tok             bw_read_tok
+#define stmt                 bw_stmt
+#define stmt_reset           bw_stmt_reset
+#define tokf                 bw_tokf
+#define tokn                 bw_tokn
+#define tok_num_is_i64       bw_tok_num_is_i64
+#define tokq                 bw_tokq
+#define tokv                 bw_tokv
+#define ungot                bw_ungot
+#define vown                 bw_vown
+#define vsp                  bw_vsp
+#define vstack               bw_vstack
+#define want                 bw_want
+
 #else /* standalone */
 
 #include <stdio.h>

@@ -2247,8 +2247,7 @@ c2wasm CODE REVIEW (2026-12-10) -- 132 findings: 7 critical, 47 high, 54
       `make test-emb` fails if the embedded object exports a name without
       the prefix. Checked in the rebuilt simulator: no compiler name in its
       dynamic symbol table, and the libraries bind accept to libc.
-      (bas2wasm's embedded build still exports some 20 unprefixed names,
-      none of them a libc name; not changed.)
+      (bas2wasm's embedded build exported 19 unprefixed names: #207.)
     - #include names longer than 127 characters (R132's other half) and
       include depth (R131) were fixed by #187/#196.
 
@@ -2361,6 +2360,25 @@ c2wasm CODE REVIEW (2026-12-10) -- 132 findings: 7 critical, 47 high, 54
     tools/fwhost `make test` passed on its three hosts; both firmware
     targets and the simulator built. Nothing was run on a cone: the
     device's `compile` command with a full file system is not tested.
+
+#207 FIXED -- bas2wasm's embedded build exported 19 names without the bw_
+    prefix: base_expr, compile_builtin_expr, line_buf, lp, need,
+    next_line, read_tok, stmt, stmt_reset, tokf, tokn, tok_num_is_i64,
+    tokq, tokv, ungot, vown, vsp, vstack, want. No collision was known:
+    none is a libc name, and no library the simulator loads imports one.
+    But the firmware and the simulator link bas2wasm with c2wasm, lwIP
+    and Qt, and c2wasm's unprefixed `accept` had taken libc's place in
+    the simulator (#202). bas2wasm_platform.h maps all 19; <limits.h> and
+    <stdarg.h> moved into bas2wasm.h above the platform header, so that
+    no system header is read after the macros. bas2wasm's `make test`
+    builds the embedded object as the wrappers do, with and without the
+    firmware's PSRAM option, and fails if nm shows an external name
+    without the bw_ or bas2wasm_ prefix (84 and 88 names, all prefixed).
+    The standalone compiler is unchanged (`make verify` byte-identical);
+    bas2wasm make test 174, test-runtime 107, test-host 108, test-sim
+    102 passed; both firmware targets and the simulator built, and the
+    simulator's symbol table has the bw_ names and none of the plain
+    ones. Not run on a cone.
 
 STILL OPEN / by design:
     - c2wasm: the defects noticed while fixing the review's findings
